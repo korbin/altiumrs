@@ -88,18 +88,53 @@ impl Document {
     }
 
     /// The regions of `ShapeBasedRegions6`: each region's shape with its
-    /// arcs exact ([`super::primitives::ShapeBasedRegion`]). Empty where the
-    /// board has none.
+    /// arcs exact ([`super::primitives::ShapeBasedRegion`]), one per region in
+    /// [`Self::regions`] order. Read from the regions' `shape_outline`s (a
+    /// region without one stands in with its straight outline), or from the
+    /// stream itself where the reader kept it verbatim. Empty where the board
+    /// has no regions.
     ///
     /// # Errors
     ///
-    /// [`crate::Error::Corrupt`] where a record holds fewer bytes than its
-    /// vertex counts say.
+    /// [`crate::Error::Corrupt`] where a verbatim stream's record holds fewer
+    /// bytes than its vertex counts say.
     pub fn shape_based_regions(&self) -> Result<Vec<super::primitives::ShapeBasedRegion>> {
-        match self.additional_streams.get("ShapeBasedRegions6/Data") {
-            Some(data) => super::reader::read_shape_based_regions(data),
-            None => Ok(Vec::new()),
+        if let Some(data) = self.additional_streams.get("ShapeBasedRegions6/Data") {
+            return super::reader::read_shape_based_regions(data);
         }
+        Ok(self
+            .regions
+            .iter()
+            .map(|r| super::primitives::ShapeBasedRegion {
+                layer: r.layer,
+                net_index: r.net_index,
+                component_index: r.component_index,
+                kind: r.kind,
+                vertices: r.shape_outline.clone().unwrap_or_else(|| {
+                    r.outline
+                        .iter()
+                        .chain(r.outline.first())
+                        .map(|&point| super::primitives::ShapeVertex {
+                            point,
+                            ..Default::default()
+                        })
+                        .collect()
+                }),
+                holes: if r.holes_exact.is_empty() {
+                    r.holes
+                        .iter()
+                        .map(|h| {
+                            h.iter()
+                                .map(|p| (f64::from(p.x.to_raw()), f64::from(p.y.to_raw())))
+                                .collect()
+                        })
+                        .collect()
+                } else {
+                    r.holes_exact.clone()
+                },
+                parameters: r.additional_parameters.clone().unwrap_or_default(),
+            })
+            .collect())
     }
 
     /// The board's Pad/Via Library ([`super::padvia`]): its templates, the

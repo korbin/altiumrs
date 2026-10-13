@@ -17,12 +17,12 @@ use super::binary::{
 use super::component::Component;
 use super::document::Document;
 use super::library::Library;
-use super::primitives::{Arc, ComponentBody, Fill, Pad, Region, Text, Track, Via};
+use super::primitives::{Arc, ComponentBody, Fill, Pad, Region, ShapeVertex, Text, Track, Via};
 use crate::binary::BinaryWriter;
 use crate::compound::CompoundFile;
-use crate::coord::Coord;
+use crate::coord::{Coord, CoordPoint};
 use crate::encoding;
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::parameter::ParameterMap;
 
 // Library writer
@@ -1507,8 +1507,9 @@ fn splice_region_raw(raw: &[u8], region: &Region, pad_ordinal: Option<usize>) ->
                 let (Some(xb), Some(yb)) = (raw.get(*o..*o + 8), raw.get(*o + 8..*o + 16)) else {
                     return false;
                 };
-                let x = f64::from_le_bytes(xb.try_into().unwrap()) as i32;
-                let y = f64::from_le_bytes(yb.try_into().unwrap()) as i32;
+                // Rounded, as the reader rounds them into the typed outline.
+                let x = f64::from_le_bytes(xb.try_into().unwrap()).round() as i32;
+                let y = f64::from_le_bytes(yb.try_into().unwrap()).round() as i32;
                 if x != p.x.to_raw() || y != p.y.to_raw() {
                     return false;
                 }
@@ -1748,6 +1749,15 @@ fn write_region<W: Write + Seek>(
         for pt in &region.outline {
             w.write_f64(pt.x.to_raw() as f64)?;
             w.write_f64(pt.y.to_raw() as f64)?;
+        }
+        // Holes follow as Altium writes them: one [u32 n][n x (f64, f64)]
+        // list each, to the end of the record.
+        for hole in &region.holes {
+            w.write_u32(hole.len() as u32)?;
+            for pt in hole {
+                w.write_f64(pt.x.to_raw() as f64)?;
+                w.write_f64(pt.y.to_raw() as f64)?;
+            }
         }
         Ok(())
     })
@@ -2237,15 +2247,22 @@ fn write_doc_storages_in_canonical_order(
     emit_or_consume(cf, leftover, "Texts6", 0, &[])?;
     write_doc_fills(cf, doc)?;
     emit_or_consume(cf, leftover, "Fills6", 0, &[])?;
-    write_doc_regions(cf, doc)?;
+    // The shape-based twins are rebuilt from their primitives unless the
+    // reader had to keep a stream verbatim (it didn't pair).
+    let region_twins =
+        write_doc_regions(cf, doc, !leftover.contains_key("ShapeBasedRegions6/Data"))?;
     emit_or_consume(cf, leftover, "Regions6", 0, &[])?;
-    write_doc_component_bodies(cf, doc)?;
+    let body_twins = write_doc_component_bodies(
+        cf,
+        doc,
+        !leftover.contains_key("ShapeBasedComponentBodies6/Data"),
+    )?;
     emit_or_consume(cf, leftover, "ComponentBodies6", 0, &[])?;
     emit_or_consume(cf, leftover, "Pin Swap Options6", 0, &default_pin_swap)?;
     write_doc_wide_strings(cf, doc)?;
     emit_or_consume(cf, leftover, "WideStrings6", 0, &[])?;
-    emit_or_consume(cf, leftover, "ShapeBasedRegions6", 0, &[])?;
-    emit_or_consume(cf, leftover, "ShapeBasedComponentBodies6", 0, &[])?;
+    emit_shape_twins(cf, leftover, "ShapeBasedRegions6", region_twins)?;
+    emit_shape_twins(cf, leftover, "ShapeBasedComponentBodies6", body_twins)?;
     emit_or_consume(cf, leftover, "Models", 0, &[])?;
     emit_or_consume(cf, leftover, "ModelsNoEmbed", 0, &[])?;
     emit_or_consume(cf, leftover, "Textures", 0, &[])?;
@@ -2540,14 +2557,220 @@ fn write_region_doc<W: Write + Seek>(bw: &mut BinaryWriter<W>, region: &Region) 
     // which the document writes in `Document::pads` order.
     write_region(bw, region, region.pad_ref.map(|index| index + 1))
 }
-write_doc_collection!(write_doc_regions, regions, "Regions6", 11, write_region_doc);
-write_doc_collection!(
-    write_doc_component_bodies,
-    component_bodies,
-    "ComponentBodies6",
-    12,
-    write_component_body
-);
+/// `Regions6`, and when `twins`, the matching `ShapeBasedRegions6` records
+/// (count, data) for [`emit_shape_twins`].
+fn write_doc_regions(
+    cf: &mut CompoundFile,
+    document: &Document,
+    twins: bool,
+) -> Result<Option<(usize, Vec<u8>)>> {
+    write_doc_twinned(
+        cf,
+        "Regions6",
+        11,
+        twins,
+        document.regions.iter().enumerate().map(|(i, region)| {
+            let what = move || {
+                format!(
+                    "region {i} (component {}, layer {})",
+                    region.component_index, region.layer
+                )
+            };
+            (
+                region.shape_outline.as_deref(),
+                Box::new(what) as Box<dyn Fn() -> String>,
+                region,
+            )
+        }),
+        // A closure: the fn item is not general over the writer's borrow.
+        #[allow(clippy::redundant_closure)]
+        |bw, region| write_region_doc(bw, region),
+    )
+}
+
+/// `ComponentBodies6`, and when `twins`, the `ShapeBasedComponentBodies6`
+/// records, as [`write_doc_regions`].
+fn write_doc_component_bodies(
+    cf: &mut CompoundFile,
+    document: &Document,
+    twins: bool,
+) -> Result<Option<(usize, Vec<u8>)>> {
+    write_doc_twinned(
+        cf,
+        "ComponentBodies6",
+        12,
+        twins,
+        document
+            .component_bodies
+            .iter()
+            .enumerate()
+            .map(|(i, body)| {
+                let what = move || {
+                    format!(
+                        "component body {i} (component {}, {})",
+                        body.component_index, body.layer_name
+                    )
+                };
+                (
+                    body.shape_outline.as_deref(),
+                    Box::new(what) as Box<dyn Fn() -> String>,
+                    body,
+                )
+            }),
+        #[allow(clippy::redundant_closure)]
+        |bw, body| write_component_body(bw, body),
+    )
+}
+
+/// Write a primitive storage record by record and, when `twins`, build each
+/// record's shape-based twin from the bytes just written (see
+/// [`shape_twin_record`]). Returns the twins' (count, data).
+fn write_doc_twinned<'a, T: 'a>(
+    cf: &mut CompoundFile,
+    storage: &str,
+    tag: u8,
+    twins: bool,
+    items: impl ExactSizeIterator<
+        Item = (
+            Option<&'a [ShapeVertex]>,
+            Box<dyn Fn() -> String + 'a>,
+            &'a T,
+        ),
+    >,
+    write_one: impl Fn(&mut BinaryWriter<&mut Cursor<Vec<u8>>>, &T) -> Result<()>,
+) -> Result<Option<(usize, Vec<u8>)>> {
+    let count = items.len();
+    if count == 0 {
+        return Ok(None);
+    }
+    cf.create_storage(storage)?;
+    write_storage_header(cf, &format!("{storage}/Header"), count as i32)?;
+    let mut data = Vec::<u8>::new();
+    let mut twin_data = Vec::<u8>::new();
+    for (shape, what, item) in items {
+        let mut buf = Cursor::new(Vec::<u8>::new());
+        {
+            let mut bw = BinaryWriter::new(&mut buf);
+            write_one(&mut bw, item)?;
+        }
+        let record = buf.into_inner();
+        data.push(tag);
+        data.extend_from_slice(&record);
+        if twins {
+            shape_twin_record(&mut twin_data, tag, &record, shape, &*what)?;
+        }
+    }
+    cf.write_stream(format!("{storage}/Data"), &data)?;
+    Ok(twins.then_some((count, twin_data)))
+}
+
+/// Append the shape-based twin of a primitive record (`primary`: as written,
+/// `u32` size then body) to `out`. Altium's twin shares the primitive's
+/// header and parameters and whatever follows its outline (a region's
+/// holes); only the outline differs: [`ShapeVertex`]es with arcs exact and
+/// a closing vertex. `shape` supplies them; `None` (or empty) derives
+/// straight edges from the primitive's outline. A `shape` whose bounding box
+/// is more than [`SHAPE_OUTLINE_TOLERANCE`] from the written outline's is an
+/// error: the primitive was moved without it.
+///
+/// [`SHAPE_OUTLINE_TOLERANCE`]: super::primitives::SHAPE_OUTLINE_TOLERANCE
+fn shape_twin_record(
+    out: &mut Vec<u8>,
+    tag: u8,
+    primary: &[u8],
+    shape: Option<&[ShapeVertex]>,
+    what: &dyn Fn() -> String,
+) -> Result<()> {
+    let layout = || Error::corrupt(format!("{}: unexpected record layout", what()));
+    let u32_at = |b: &[u8], o: usize| {
+        b.get(o..o + 4)
+            .map(|v| u32::from_le_bytes(v.try_into().unwrap()) as usize)
+    };
+    let body = primary.get(4..).ok_or_else(layout)?;
+    let geo = 22 + u32_at(body, 18).ok_or_else(layout)?;
+    let n = u32_at(body, geo).ok_or_else(layout)?;
+    let points_end = geo + 4 + n * 16;
+    let outline: Vec<(f64, f64)> = body
+        .get(geo + 4..points_end)
+        .ok_or_else(layout)?
+        .chunks_exact(16)
+        .map(|c| {
+            (
+                f64::from_le_bytes(c[..8].try_into().unwrap()),
+                f64::from_le_bytes(c[8..].try_into().unwrap()),
+            )
+        })
+        .collect();
+    let derived: Vec<ShapeVertex>;
+    let vertices: &[ShapeVertex] = match shape.filter(|v| !v.is_empty()) {
+        Some(vertices) => {
+            let gap = super::reader::bounds_gap(
+                super::primitives::shape_outline_bounds(vertices),
+                super::reader::points_bounds(outline.iter().copied()),
+            );
+            if gap > super::primitives::SHAPE_OUTLINE_TOLERANCE {
+                return Err(Error::inconsistent(format!(
+                    "{}: its shape_outline lies {:.3} mm from its outline - move it with the outline, or set it to null to derive it",
+                    what(),
+                    gap / 393_700.787
+                )));
+            }
+            vertices
+        }
+        None => {
+            derived = outline
+                .iter()
+                .chain(outline.first())
+                .map(|&(x, y)| ShapeVertex {
+                    point: CoordPoint::new(
+                        Coord::from_raw(x.round() as i32),
+                        Coord::from_raw(y.round() as i32),
+                    ),
+                    ..ShapeVertex::default()
+                })
+                .collect();
+            &derived
+        }
+    };
+    let mut b = Vec::with_capacity(geo + 4 + 37 * vertices.len().max(1) + body.len() - points_end);
+    b.extend_from_slice(&body[..geo]);
+    b.extend_from_slice(&(vertices.len().saturating_sub(1) as u32).to_le_bytes());
+    if vertices.is_empty() {
+        b.extend_from_slice(&[0u8; 37]); // an empty outline still stores its closing vertex
+    }
+    for v in vertices {
+        b.push(u8::from(v.is_round));
+        for value in [v.point.x, v.point.y, v.center.x, v.center.y, v.radius] {
+            b.extend_from_slice(&value.to_raw().to_le_bytes());
+        }
+        b.extend_from_slice(&v.start_angle.to_le_bytes());
+        b.extend_from_slice(&v.end_angle.to_le_bytes());
+    }
+    b.extend_from_slice(&body[points_end..]);
+    out.push(tag);
+    out.extend_from_slice(&(b.len() as u32).to_le_bytes());
+    out.extend_from_slice(&b);
+    Ok(())
+}
+
+/// Emit a shape-based storage: the twins built from the primitives when
+/// there are any, else the verbatim / default stub as before.
+fn emit_shape_twins(
+    cf: &mut CompoundFile,
+    leftover: &mut std::collections::BTreeMap<String, Vec<u8>>,
+    storage: &str,
+    twins: Option<(usize, Vec<u8>)>,
+) -> Result<()> {
+    let Some((count, data)) = twins else {
+        return emit_or_consume(cf, leftover, storage, 0, &[]);
+    };
+    leftover.remove(&format!("{storage}/Header"));
+    leftover.remove(&format!("{storage}/Data"));
+    cf.create_storage(storage)?;
+    write_storage_header(cf, &format!("{storage}/Header"), count as i32)?;
+    cf.write_stream(format!("{storage}/Data"), &data)?;
+    Ok(())
+}
 
 /// Writes a `*6/Data` stream as a sequence of C-string parameter blocks, one
 /// per item, with the standard `Header` companion stream.

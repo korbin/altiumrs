@@ -34,6 +34,11 @@ pub enum Error {
     /// Bad UTF-8 / decoding error while reading a string field.
     #[error("invalid string encoding: {0}")]
     Encoding(String),
+
+    /// The document contradicts itself in a way the writer won't paper over
+    /// (e.g. a primitive moved without its shape-based twin).
+    #[error("inconsistent document: {message}")]
+    Inconsistent { message: String },
 }
 
 impl Error {
@@ -52,6 +57,13 @@ impl Error {
             message: message.into(),
             stream: Some(stream.into()),
             path: None,
+        }
+    }
+
+    /// Build an `Inconsistent` error.
+    pub fn inconsistent(message: impl Into<String>) -> Self {
+        Self::Inconsistent {
+            message: message.into(),
         }
     }
 

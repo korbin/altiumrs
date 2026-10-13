@@ -40,7 +40,7 @@ pub use padvia::{
 };
 pub use polygon::{Polygon, PolygonVertex, VertexKind};
 pub use primitives::{
-    Arc, ComponentBody, Fill, Net, Pad, Region, RegionKind, ShapeBasedRegion, ShapeVertex, Text,
-    Track, Via,
+    Arc, ComponentBody, Fill, Net, Pad, Region, RegionKind, SHAPE_OUTLINE_TOLERANCE,
+    ShapeBasedRegion, ShapeVertex, Text, Track, Via, shape_outline_bounds,
 };
 pub use rule::{DifferentialPair, ObjectClass, Room, Rule};

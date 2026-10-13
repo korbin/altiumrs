@@ -1136,6 +1136,34 @@ fn read_fill<R: Read + Seek>(br: &mut BinaryReader<R>) -> Result<Option<Fill>> {
 }
 
 /// A stored double in raw units as the nearest raw coordinate.
+/// `[u32 n][n x (f64, f64)]` hole outlines from the bytes after a region's
+/// outline: `stated` of them where the record says how many, otherwise as
+/// many as fill `data` exactly. `None` when they don't parse that way (the
+/// tail is something else, left to the raw record).
+pub(crate) fn parse_hole_lists(data: &[u8], stated: Option<usize>) -> Option<Vec<Vec<(f64, f64)>>> {
+    let mut out = Vec::new();
+    let mut off = 0usize;
+    while stated.map_or(off < data.len(), |count| out.len() < count) {
+        let n = u32::from_le_bytes(data.get(off..off + 4)?.try_into().ok()?) as usize;
+        off += 4;
+        let end = off.checked_add(n.checked_mul(16)?)?;
+        let bytes = data.get(off..end)?;
+        out.push(
+            bytes
+                .chunks_exact(16)
+                .map(|c| {
+                    (
+                        f64::from_le_bytes(c[..8].try_into().unwrap()),
+                        f64::from_le_bytes(c[8..].try_into().unwrap()),
+                    )
+                })
+                .collect(),
+        );
+        off = end;
+    }
+    (stated.is_some() || off == data.len()).then_some(out)
+}
+
 fn raw_coord(value: f64) -> Coord {
     Coord::from_raw(value.round() as i32)
 }
@@ -1183,22 +1211,15 @@ pub(crate) fn read_shape_based_region<R: Read + Seek>(
             end_angle,
         });
     }
-    let hole_count = parameters.get_i32("HOLECOUNT").unwrap_or(0).max(0);
-    let mut holes = Vec::new();
-    for _ in 0..hole_count {
-        let n = u64::from(br.read_u32()?);
-        if n * 16 > size.saturating_sub(br.position()?) {
-            return Err(Error::corrupt_in(
-                "shape-based region: a hole with more vertices than its record holds",
-                "ShapeBasedRegions6",
-            ));
-        }
-        let mut hole = Vec::with_capacity(n as usize);
-        for _ in 0..n {
-            hole.push((br.read_f64()?, br.read_f64()?));
-        }
-        holes.push(hole);
-    }
+    // Holes run to the end of the record, as in `Regions6`.
+    let geometry_end = br.position()? as usize;
+    let stated = parameters.get_i32("HOLECOUNT").map(|c| c.max(0) as usize);
+    let Some(holes) = parse_hole_lists(&body[geometry_end..], stated) else {
+        return Err(Error::corrupt_in(
+            "shape-based region: its tail is not a run of hole outlines",
+            "ShapeBasedRegions6",
+        ));
+    };
     let mut region = super::primitives::ShapeBasedRegion {
         layer: i32::from(cp.layer),
         net_index: if cp.net_index >= 0 {
@@ -1222,11 +1243,21 @@ pub(crate) fn read_shape_based_region<R: Read + Seek>(
 pub(crate) fn read_shape_based_regions(
     data: &[u8],
 ) -> Result<Vec<super::primitives::ShapeBasedRegion>> {
+    read_shape_based_records(data, ObjectId::Region)
+}
+
+/// Every `id` record of a shape-based stream (`ShapeBasedRegions6`: regions,
+/// `ShapeBasedComponentBodies6`: component bodies; the records share one
+/// layout).
+pub(crate) fn read_shape_based_records(
+    data: &[u8],
+    record: ObjectId,
+) -> Result<Vec<super::primitives::ShapeBasedRegion>> {
     let mut br = BinaryReader::new(Cursor::new(data.to_vec()))?;
     let mut out = Vec::new();
     while br.has_more()? {
         let id = br.read_u8()?;
-        if id != ObjectId::Region as u8 {
+        if id != record as u8 {
             br.skip_block()?;
             continue;
         }
@@ -1268,26 +1299,18 @@ fn read_region<R: Read + Seek>(br: &mut BinaryReader<R>) -> Result<Option<Region
     }
 
     // Hole outlines follow the main outline, one [u32 n][n x (f64,f64)]
-    // list each; HOLECOUNT in the param block is authoritative.
-    let hole_count = parameters.get_i32("HOLECOUNT").unwrap_or(0).max(0);
-    for _ in 0..hole_count {
-        let remaining = u64::from(size).saturating_sub(br.position()? - start);
-        if remaining < 4 {
-            break;
-        }
-        let n = br.read_u32()? as u64;
-        let remaining = u64::from(size).saturating_sub(br.position()? - start);
-        if n * 16 > remaining {
-            break;
-        }
-        let mut hole = Vec::with_capacity(n as usize);
-        let mut exact = Vec::with_capacity(n as usize);
-        for _ in 0..n {
-            let (x, y) = (br.read_f64()?, br.read_f64()?);
-            exact.push((x, y));
-            hole.push(CoordPoint::new(raw_coord(x), raw_coord(y)));
-        }
-        region.holes.push(hole);
+    // list each. HOLECOUNT, where a record states it, gives their number;
+    // Altium's documents leave it out and run the lists to the end of the
+    // record (a polygon pour's piece with islands cut out of it).
+    let geometry_end = (br.position()? - start) as usize;
+    let stated = parameters.get_i32("HOLECOUNT").map(|c| c.max(0) as usize);
+    for exact in parse_hole_lists(&body[geometry_end..], stated).unwrap_or_default() {
+        region.holes.push(
+            exact
+                .iter()
+                .map(|&(x, y)| CoordPoint::new(raw_coord(x), raw_coord(y)))
+                .collect(),
+        );
         region.holes_exact.push(exact);
     }
 
@@ -1686,6 +1709,7 @@ impl Document {
         read_nets(&mut cf, &mut document)?;
         read_components(&mut cf, &mut document)?;
         read_doc_primitive_streams(&mut cf, &mut document, &wide_strings, &mut diagnostics)?;
+        let modeled_shapes = attach_shape_outlines(&mut cf, &mut document, &mut diagnostics)?;
         read_polygons(&mut cf, &mut document)?;
         read_rules(&mut cf, &mut document)?;
         read_classes(&mut cf, &mut document)?;
@@ -1696,6 +1720,17 @@ impl Document {
         resolve_region_pads(&mut document);
         assign_primitives_to_components(&mut document);
         read_doc_additional_streams(&mut cf, &mut document, &mut diagnostics)?;
+        // Twins now held by their primitives are rebuilt from them on write.
+        for (storage, modeled) in SHAPE_BASED_STORAGES.iter().zip(modeled_shapes) {
+            if modeled {
+                document
+                    .additional_streams
+                    .remove(&format!("{storage}/Data"));
+                document
+                    .additional_streams
+                    .remove(&format!("{storage}/Header"));
+            }
+        }
 
         document.diagnostics = diagnostics;
         Ok(document)
@@ -1720,6 +1755,208 @@ impl Document {
         reader.read_to_end(&mut bytes).await?;
         Self::from_bytes(bytes)
     }
+}
+
+/// The shape-based twin storages, in `[regions, component bodies]` order.
+pub(crate) const SHAPE_BASED_STORAGES: [&str; 2] =
+    ["ShapeBasedRegions6", "ShapeBasedComponentBodies6"];
+
+/// Bounding box `(min x, min y, max x, max y)` of raw-unit points.
+pub(crate) fn points_bounds(
+    points: impl IntoIterator<Item = (f64, f64)>,
+) -> Option<(f64, f64, f64, f64)> {
+    points.into_iter().fold(None, |b, (x, y)| {
+        Some(match b {
+            None => (x, y, x, y),
+            Some((x0, y0, x1, y1)) => (x0.min(x), y0.min(y), x1.max(x), y1.max(y)),
+        })
+    })
+}
+
+/// How far apart two bounding boxes are: the largest gap between matching
+/// edges, in raw units (`f64::INFINITY` when only one exists).
+pub(crate) fn bounds_gap(a: Option<(f64, f64, f64, f64)>, b: Option<(f64, f64, f64, f64)>) -> f64 {
+    match (a, b) {
+        (None, None) => 0.0,
+        (Some(a), Some(b)) => (a.0 - b.0)
+            .abs()
+            .max((a.1 - b.1).abs())
+            .max((a.2 - b.2).abs())
+            .max((a.3 - b.3).abs()),
+        _ => f64::INFINITY,
+    }
+}
+
+fn stale_why(gap: f64) -> String {
+    if gap.is_finite() {
+        format!("{:.3} mm from its outline", gap / 393_700.787)
+    } else {
+        "on another layer, or with other holes".to_string()
+    }
+}
+
+/// Pair `ShapeBasedRegions6` / `ShapeBasedComponentBodies6` with `Regions6` /
+/// `ComponentBodies6`. Altium writes one twin per primitive, in the same
+/// order, on the same layer and component, carrying the primitive's outline
+/// with its arcs exact (and, for a region, the same holes). Each twin's
+/// vertices become the primitive's `shape_outline`. A twin that no longer
+/// covers its primitive (a tool moved one and left the other) is dropped, so
+/// the writer rebuilds it from the outline. Returns which streams are now
+/// modelled (`[regions, bodies]`); one that doesn't pair is kept verbatim in
+/// `additional_streams`.
+fn attach_shape_outlines(
+    cf: &mut CompoundFile,
+    document: &mut Document,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> Result<[bool; 2]> {
+    let tolerance = super::primitives::SHAPE_OUTLINE_TOLERANCE;
+    let mut modeled = [false, false];
+
+    let twins = |cf: &mut CompoundFile,
+                 storage: &str,
+                 record: ObjectId,
+                 diagnostics: &mut Vec<Diagnostic>|
+     -> Result<Option<Vec<super::primitives::ShapeBasedRegion>>> {
+        let Some(data) = cf.try_read_stream(format!("{storage}/Data"))? else {
+            return Ok(None);
+        };
+        match read_shape_based_records(&data, record) {
+            Ok(twins) => Ok(Some(twins)),
+            Err(e) => {
+                diagnostics.push(Diagnostic::warning_in(
+                    format!("{e}; kept verbatim"),
+                    storage,
+                ));
+                Ok(None)
+            }
+        }
+    };
+
+    if let Some(twins) = twins(cf, SHAPE_BASED_STORAGES[0], ObjectId::Region, diagnostics)? {
+        let regions = &mut document.regions;
+        let unpaired = (twins.len() != regions.len())
+            .then(|| format!("{} records for {} regions", twins.len(), regions.len()))
+            .or_else(|| {
+                twins
+                    .iter()
+                    .zip(regions.iter())
+                    .enumerate()
+                    .find_map(|(i, (t, r))| {
+                        (t.component_index != r.component_index).then(|| {
+                            format!("record {i} belongs to another component than its region")
+                        })
+                    })
+            });
+        match unpaired {
+            Some(why) => diagnostics.push(Diagnostic::warning_in(
+                format!("does not pair with Regions6 ({why}); kept verbatim"),
+                SHAPE_BASED_STORAGES[0],
+            )),
+            None => {
+                for (i, (twin, region)) in twins.into_iter().zip(regions.iter_mut()).enumerate() {
+                    let outline = if region.outline_exact.is_empty() {
+                        points_bounds(
+                            region
+                                .outline
+                                .iter()
+                                .map(|p| (f64::from(p.x.to_raw()), f64::from(p.y.to_raw()))),
+                        )
+                    } else {
+                        points_bounds(region.outline_exact.iter().copied())
+                    };
+                    // A flipped or reshaped region shows as another layer or other holes.
+                    let gap = if twin.layer != region.layer || twin.holes != region.holes_exact {
+                        f64::INFINITY
+                    } else {
+                        bounds_gap(
+                            super::primitives::shape_outline_bounds(&twin.vertices),
+                            outline,
+                        )
+                    };
+                    if gap > tolerance {
+                        diagnostics.push(
+                            Diagnostic::warning_in(
+                                format!(
+                                    "stale twin of region {i} (component {}): {}; rebuilt from the outline on write",
+                                    region.component_index,
+                                    stale_why(gap)
+                                ),
+                                SHAPE_BASED_STORAGES[0],
+                            )
+                            .with_record(i),
+                        );
+                        region.shape_outline = None;
+                    } else {
+                        region.shape_outline = Some(twin.vertices);
+                    }
+                }
+                modeled[0] = true;
+            }
+        }
+    }
+
+    if let Some(twins) = twins(
+        cf,
+        SHAPE_BASED_STORAGES[1],
+        ObjectId::ComponentBody,
+        diagnostics,
+    )? {
+        let bodies = &mut document.component_bodies;
+        let unpaired = (twins.len() != bodies.len())
+            .then(|| format!("{} records for {} bodies", twins.len(), bodies.len()))
+            .or_else(|| {
+                twins
+                    .iter()
+                    .zip(bodies.iter())
+                    .enumerate()
+                    .find_map(|(i, (t, b))| {
+                        (t.component_index != b.component_index).then(|| {
+                            format!("record {i} belongs to another component than its body")
+                        })
+                    })
+            });
+        match unpaired {
+            Some(why) => diagnostics.push(Diagnostic::warning_in(
+                format!("does not pair with ComponentBodies6 ({why}); kept verbatim"),
+                SHAPE_BASED_STORAGES[1],
+            )),
+            None => {
+                for (i, (twin, body)) in twins.into_iter().zip(bodies.iter_mut()).enumerate() {
+                    let outline = points_bounds(
+                        body.outline
+                            .iter()
+                            .map(|p| (f64::from(p.x.to_raw()), f64::from(p.y.to_raw()))),
+                    );
+                    let gap = if twin.layer != body.layer || !twin.holes.is_empty() {
+                        f64::INFINITY
+                    } else {
+                        bounds_gap(
+                            super::primitives::shape_outline_bounds(&twin.vertices),
+                            outline,
+                        )
+                    };
+                    if gap > tolerance {
+                        diagnostics.push(
+                            Diagnostic::warning_in(
+                                format!(
+                                    "stale twin of component body {i} (component {}): {}; rebuilt from the outline on write",
+                                    body.component_index,
+                                    stale_why(gap)
+                                ),
+                                SHAPE_BASED_STORAGES[1],
+                            )
+                            .with_record(i),
+                        );
+                        body.shape_outline = None;
+                    } else {
+                        body.shape_outline = Some(twin.vertices);
+                    }
+                }
+                modeled[1] = true;
+            }
+        }
+    }
+    Ok(modeled)
 }
 
 fn read_doc_wide_strings(cf: &mut CompoundFile) -> Result<Vec<String>> {

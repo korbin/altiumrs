@@ -199,6 +199,22 @@ fn apply_to_region(t: &WorldTransform, region: &mut Region) {
             *p = t.apply_point(*p);
         }
     }
+    if let Some(shape) = &mut region.shape_outline {
+        apply_to_shape_outline(t, shape);
+    }
+}
+
+/// A shape-based outline moves with its primitive: points, and for arc
+/// vertices the centre and sweep (the closing vertex's unused arc fields
+/// stay as stored).
+fn apply_to_shape_outline(t: &WorldTransform, vertices: &mut [super::primitives::ShapeVertex]) {
+    for v in vertices {
+        v.point = t.apply_point(v.point);
+        if v.is_round {
+            v.center = t.apply_point(v.center);
+            apply_to_sweep(t, &mut v.start_angle, &mut v.end_angle);
+        }
+    }
 }
 
 fn apply_to_polygon(t: &WorldTransform, poly: &mut Polygon) {
@@ -219,6 +235,9 @@ fn apply_to_polygon_vertex(t: &WorldTransform, v: &mut PolygonVertex) {
 fn apply_to_body(t: &WorldTransform, body: &mut ComponentBody) {
     for p in &mut body.outline {
         *p = t.apply_point(*p);
+    }
+    if let Some(shape) = &mut body.shape_outline {
+        apply_to_shape_outline(t, shape);
     }
     body.model_2d_location = t.apply_point(body.model_2d_location);
     body.model_2d_rotation = t.stored_rotation(body.model_2d_rotation);

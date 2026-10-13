@@ -973,6 +973,18 @@ pub struct Region {
     /// Hole outlines (cutouts) following the main outline on disk.
     #[cfg_attr(feature = "serde", serde(default))]
     pub holes: Vec<Vec<CoordPoint>>,
+    /// The outline with its arcs exact: the vertices of the region's
+    /// `ShapeBasedRegions6` twin, as stored, the last one closing the outline
+    /// (it repeats the first point). Altium draws a custom pad's shape and
+    /// sizes its selection from it, so it must move with [`Self::outline`]:
+    /// the writer refuses one more than [`SHAPE_OUTLINE_TOLERANCE`] away, and
+    /// `None` (or empty) writes a straight-edged twin derived from the
+    /// outline. The twin's header, parameters and holes are the region's own.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub shape_outline: Option<Vec<ShapeVertex>>,
     /// The outline's vertices as the file stores them: doubles in raw
     /// units (a ten-thousandth of a mil), which [`Self::outline`] rounds.
     pub outline_exact: Vec<(f64, f64)>,
@@ -1082,6 +1094,7 @@ impl Default for Region {
         Self {
             outline: Vec::new(),
             holes: Vec::new(),
+            shape_outline: None,
             outline_exact: Vec::new(),
             holes_exact: Vec::new(),
             layer: 0,
@@ -1450,6 +1463,14 @@ impl Text {
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub struct ComponentBody {
     pub outline: Vec<CoordPoint>,
+    /// The outline with its arcs exact: the body's
+    /// `ShapeBasedComponentBodies6` twin (see [`ShapeVertex`]); as
+    /// [`Region::shape_outline`].
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub shape_outline: Option<Vec<ShapeVertex>>,
     pub layer_name: String,
     pub layer: i32,
     /// Index into the document's `Nets6` table; `0` means "no net".
@@ -1549,6 +1570,7 @@ impl Default for ComponentBody {
     fn default() -> Self {
         Self {
             outline: Vec::new(),
+            shape_outline: None,
             layer_name: "MECHANICAL1".to_string(),
             layer: 57,
             net_index: 0,
@@ -1700,8 +1722,11 @@ impl From<RegionKind> for i32 {
     }
 }
 
-/// One vertex of a [`ShapeBasedRegion`]: a point, and where it starts an
-/// arc, the arc's centre, radius and angles (degrees, counter-clockwise).
+/// One vertex of a shape-based outline ([`ShapeBasedRegion`],
+/// [`Region::shape_outline`], [`ComponentBody::shape_outline`]): a point,
+/// and where it starts an arc, the arc's centre, radius and angles (degrees;
+/// the arc sweeps counter-clockwise from `start_angle` to `end_angle`,
+/// whichever way the outline runs through it).
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub struct ShapeVertex {
@@ -1712,6 +1737,51 @@ pub struct ShapeVertex {
     pub radius: Coord,
     pub start_angle: f64,
     pub end_angle: f64,
+}
+
+/// How far (raw units) a shape-based outline's bounding box may sit from its
+/// primitive's outline before the two count as out of step: 1 mil. Altium's
+/// own twins agree to well under a thousandth of that, arcs included.
+pub const SHAPE_OUTLINE_TOLERANCE: f64 = 10_000.0;
+
+/// Bounding box `(min x, min y, max x, max y)` in raw units of a shape-based
+/// outline, arcs included (their extreme points, not just their ends).
+pub fn shape_outline_bounds(vertices: &[ShapeVertex]) -> Option<(f64, f64, f64, f64)> {
+    let mut b: Option<(f64, f64, f64, f64)> = None;
+    let mut add = |x: f64, y: f64| {
+        b = Some(match b {
+            None => (x, y, x, y),
+            Some((x0, y0, x1, y1)) => (x0.min(x), y0.min(y), x1.max(x), y1.max(y)),
+        });
+    };
+    for v in vertices {
+        add(f64::from(v.point.x.to_raw()), f64::from(v.point.y.to_raw()));
+        if !v.is_round {
+            continue;
+        }
+        let (cx, cy, r) = (
+            f64::from(v.center.x.to_raw()),
+            f64::from(v.center.y.to_raw()),
+            f64::from(v.radius.to_raw()),
+        );
+        let start = v.start_angle.rem_euclid(360.0);
+        let mut sweep = (v.end_angle - v.start_angle).rem_euclid(360.0);
+        if sweep == 0.0 && (v.end_angle - v.start_angle).abs() > 1e-9 {
+            sweep = 360.0;
+        }
+        for a in [start, start + sweep] {
+            let t = a.to_radians();
+            add(cx + r * t.cos(), cy + r * t.sin());
+        }
+        for k in 0..4 {
+            let a = 90.0 * f64::from(k);
+            if (a - start).rem_euclid(360.0) <= sweep {
+                let t = a.to_radians();
+                add(cx + r * t.cos(), cy + r * t.sin());
+            }
+        }
+    }
+    b
 }
 
 /// A region of `ShapeBasedRegions6`: the shape Altium keeps beside a
