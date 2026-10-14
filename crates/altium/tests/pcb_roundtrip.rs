@@ -1019,3 +1019,52 @@ fn edited_pad_fields_survive_raw_record_write() {
     let reread = pcb::Library::from_bytes(again.to_bytes().unwrap()).unwrap();
     assert_eq!(reread.components[0].pads[0].raw_record, p.raw_record);
 }
+
+/// Pad-to-die length and delay sit at main block offsets 158 (`i32`) and
+/// 194 (`f64`, seconds), where KiCad's Altium importer reads them. Both the
+/// typed writer and the raw-record patch path keep them.
+#[test]
+fn pad_pin_package_length_and_delay_round_trip() {
+    let mut doc = pcb::Document::default();
+    let mut pad = pcb::Pad::default();
+    pad.designator = Some("C3".to_string());
+    pad.pin_package_length = altium::Coord::from_raw(5_910_000);
+    pad.pin_package_delay = 9.485e-11;
+    doc.pads.push(pad);
+
+    // Typed path: the bytes land at KiCad's offsets.
+    let bytes = doc.to_bytes().expect("write");
+    let mut cf = altium::compound::CompoundFile::open(bytes.clone()).expect("open");
+    let data = cf.read_stream("Pads6/Data").expect("Pads6/Data");
+    assert_eq!(data[0], 2, "pad record type");
+    let mut at = 1usize;
+    for _ in 0..4 {
+        let n = u32::from_le_bytes(data[at..at + 4].try_into().unwrap()) as usize;
+        at += 4 + n;
+    }
+    let n = u32::from_le_bytes(data[at..at + 4].try_into().unwrap()) as usize;
+    let main = &data[at + 4..at + 4 + n];
+    assert_eq!(n, 202);
+    assert_eq!(
+        i32::from_le_bytes(main[158..162].try_into().unwrap()),
+        5_910_000
+    );
+    assert_eq!(
+        f64::from_le_bytes(main[194..202].try_into().unwrap()),
+        9.485e-11
+    );
+
+    let back = pcb::Document::from_bytes(bytes).expect("re-parse");
+    let p = &back.pads[0];
+    assert_eq!(p.pin_package_length.to_raw(), 5_910_000);
+    assert_eq!(p.pin_package_delay, 9.485e-11);
+
+    // Raw path: a read pad carries its main block; an edit is patched in.
+    let mut edited = back.clone();
+    edited.pads[0].pin_package_length = altium::Coord::from_raw(0);
+    edited.pads[0].pin_package_delay = 1.7965e-10;
+    assert!(edited.pads[0].raw_record.is_some());
+    let again = pcb::Document::from_bytes(edited.to_bytes().expect("write")).expect("re-parse");
+    assert_eq!(again.pads[0].pin_package_length.to_raw(), 0);
+    assert_eq!(again.pads[0].pin_package_delay, 1.7965e-10);
+}

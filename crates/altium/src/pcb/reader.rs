@@ -548,6 +548,18 @@ fn read_pad<R: Read + Seek>(br: &mut BinaryReader<R>) -> Result<Option<Pad>> {
     if r > 0 {
         br.skip(r)?;
     }
+    // Pad-to-die length and delay (Altium's pin package length and delay):
+    // offsets 158 (`i32`, Altium units) and 194 (`f64`, seconds) of a main
+    // block of at least 202 bytes, where KiCad's Altium importer reads them.
+    let (pin_package_length, pin_package_delay) = if main_body.len() >= 202 {
+        let at = |off: usize, n: usize| &main_body[off..off + n];
+        (
+            i32::from_le_bytes(at(158, 4).try_into().expect("4 bytes")),
+            f64::from_le_bytes(at(194, 8).try_into().expect("8 bytes")),
+        )
+    } else {
+        (0, 0.0)
+    };
 
     // 596-byte size/shape block — read from the outer stream; the main
     // block cursor is exhausted.
@@ -662,6 +674,8 @@ fn read_pad<R: Read + Seek>(br: &mut BinaryReader<R>) -> Result<Option<Pad>> {
     pad.solder_mask_expansion_mode = crate::MaskExpansionMode::from_raw(solder_mask_mode);
     pad.drill_type = i32::from(drill_type);
     pad.jumper_id = i32::from(jumper_id);
+    pad.pin_package_length = Coord::from_raw(pin_package_length);
+    pad.pin_package_delay = pin_package_delay;
     pad.layer_x_sizes = layer_x_sizes;
     pad.layer_y_sizes = layer_y_sizes;
     pad.internal_layer_shapes = internal_layer_shapes;

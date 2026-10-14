@@ -436,7 +436,13 @@ pub struct Pad {
     pub pad_has_offset_on_any: bool,
     pub x_pad_offset_all: Coord,
     pub y_pad_offset_all: Coord,
+    /// Pad-to-die length (Altium's pin package length): main block offset
+    /// 158, an `i32` in Altium units. Zero when unset.
     pub pin_package_length: Coord,
+    /// Pad-to-die delay (Altium's pin package delay) in seconds: main
+    /// block offset 194, an `f64`. Zero when unset.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub pin_package_delay: f64,
     pub max_c_signal_layers: Coord,
     pub max_x_signal_layers: Coord,
     pub max_y_signal_layers: Coord,
@@ -601,6 +607,7 @@ impl Default for Pad {
             x_pad_offset_all: Coord::ZERO,
             y_pad_offset_all: Coord::ZERO,
             pin_package_length: Coord::ZERO,
+            pin_package_delay: 0.0,
             max_c_signal_layers: Coord::ZERO,
             max_x_signal_layers: Coord::ZERO,
             max_y_signal_layers: Coord::ZERO,

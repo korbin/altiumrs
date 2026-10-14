@@ -963,6 +963,11 @@ fn write_pad<W: Write + Seek>(bw: &mut BinaryWriter<W>, pad: &Pad) -> Result<()>
                 }
             }
         }
+        // Pad-to-die length and delay (offsets 158 and 194).
+        if b.len() >= 202 {
+            patch_i32(&mut b, 158, pad.pin_package_length.to_raw());
+            patch_f64(&mut b, 194, pad.pin_package_delay);
+        }
         bw.write_block(|w| {
             w.write_bytes(&b)?;
             Ok(())
@@ -1040,6 +1045,12 @@ fn write_pad<W: Write + Seek>(bw: &mut BinaryWriter<W>, pad: &Pad) -> Result<()>
         w.write_i32(0)?;
         w.write_i16(pad.jumper_id as i16)?;
         w.write_i16(0)?;
+        // Pad-to-die length (offset 158) and delay (offset 194).
+        let written = (w.position()? - start) as usize;
+        w.write_fill(0, 158 - written)?;
+        w.write_i32(pad.pin_package_length.to_raw())?;
+        w.write_fill(0, 194 - 162)?;
+        w.write_f64(pad.pin_package_delay)?;
         let written = (w.position()? - start) as usize;
         if written < PAD_MAIN_BLOCK_TOTAL {
             w.write_fill(0, PAD_MAIN_BLOCK_TOTAL - written)?;
