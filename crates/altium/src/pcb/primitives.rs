@@ -38,6 +38,13 @@ pub struct Track {
     pub end: CoordPoint,
     pub width: Coord,
     pub layer: i32,
+    /// V7 layer id written in the record tail when it cannot be derived from
+    /// `layer` (mechanical layers 17..32, whose layer byte Altium clamps to
+    /// Mechanical 16). Zero means "derive from `layer`"; it only applies while
+    /// `layer` is Mechanical 16, so moving the primitive to another layer
+    /// overrides it.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub layer_v7: u32,
     pub net: Option<String>,
     pub net_index: u16,
     /// Index into the document's `components` list, `-1` for free primitives.
@@ -116,6 +123,7 @@ impl Default for Track {
             end: CoordPoint::default(),
             width: Coord::ZERO,
             layer: 0,
+            layer_v7: 0,
             net: None,
             net_index: 0,
             component_index: -1,
@@ -179,6 +187,13 @@ pub struct Arc {
     pub end_angle: f64,
     pub width: Coord,
     pub layer: i32,
+    /// V7 layer id written in the record tail when it cannot be derived from
+    /// `layer` (mechanical layers 17..32, whose layer byte Altium clamps to
+    /// Mechanical 16). Zero means "derive from `layer`"; it only applies while
+    /// `layer` is Mechanical 16, so moving the primitive to another layer
+    /// overrides it.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub layer_v7: u32,
     pub net: Option<String>,
     pub net_index: u16,
     /// Index into the document's `components` list, `-1` for free primitives.
@@ -257,6 +272,7 @@ impl Default for Arc {
             end_angle: 0.0,
             width: Coord::ZERO,
             layer: 0,
+            layer_v7: 0,
             net: None,
             net_index: 0,
             component_index: -1,
@@ -1237,7 +1253,9 @@ pub struct Text {
     pub extended: Vec<ExtendedEntry>,
     /// V7 layer id written in the record tail when it cannot be derived from
     /// `layer` (mechanical layers 17..32, whose layer byte Altium clamps to
-    /// Mechanical 16). Zero means "derive from `layer`".
+    /// Mechanical 16). Zero means "derive from `layer`"; it only applies while
+    /// `layer` is Mechanical 16, so moving the text to another layer overrides
+    /// it.
     #[cfg_attr(feature = "serde", serde(default))]
     pub layer_v7: u32,
     pub size: Coord,

@@ -26,7 +26,8 @@ pub struct EntryInfo {
 
 impl CompoundFile {
     /// Parse an existing compound file from a byte buffer.
-    pub fn open(bytes: Vec<u8>) -> Result<Self> {
+    pub fn open(mut bytes: Vec<u8>) -> Result<Self> {
+        free_stale_difat_entries(&mut bytes);
         let inner = cfb::CompoundFile::open(Cursor::new(bytes)).map_err(map_cfb_err)?;
         Ok(Self { inner })
     }
@@ -144,6 +145,48 @@ impl CompoundFile {
     }
 }
 
+const CFB_SIGNATURE: [u8; 8] = [0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1];
+const FREE_SECTOR: u32 = 0xFFFF_FFFF;
+const HEADER_DIFAT_ENTRIES: usize = 109;
+
+/// Free the DIFAT entries past the header's FAT sector count.
+///
+/// Altium can leave stale, non-free entries after the `num_fat_sectors` it
+/// records (a re-saved library listed 236 FAT sectors against a header count
+/// of 130). Altium and olefile only use the header count; cfb reads every
+/// non-free DIFAT entry as a FAT sector, so it parses unrelated sectors as FAT
+/// and rejects the file as "Malformed FAT". Clearing the extra entries in the
+/// in-memory copy gives cfb the same FAT that Altium uses.
+fn free_stale_difat_entries(bytes: &mut [u8]) {
+    let u32_at = |b: &[u8], off: usize| u32::from_le_bytes(b[off..off + 4].try_into().unwrap());
+    if bytes.len() < 512 || bytes[..8] != CFB_SIGNATURE {
+        return;
+    }
+    let shift = u16::from_le_bytes([bytes[30], bytes[31]]);
+    if shift != 9 && shift != 12 {
+        return;
+    }
+    let sector_len = 1usize << shift;
+    let num_sectors = (bytes.len() / sector_len).saturating_sub(1);
+    let num_fat = u32_at(bytes, 44) as usize;
+    // Byte offsets of every DIFAT entry, in DIFAT order.
+    let mut slots: Vec<usize> = (0..HEADER_DIFAT_ENTRIES).map(|i| 76 + 4 * i).collect();
+    let mut next = u32_at(bytes, 68);
+    let mut hops = 0;
+    while (next as usize) < num_sectors && hops < num_sectors {
+        let base = (next as usize + 1) * sector_len;
+        let per_sector = sector_len / 4 - 1;
+        slots.extend((0..per_sector).map(|i| base + 4 * i));
+        next = u32_at(bytes, base + 4 * per_sector);
+        hops += 1;
+    }
+    for &off in slots.iter().skip(num_fat) {
+        if u32_at(bytes, off) != FREE_SECTOR {
+            bytes[off..off + 4].copy_from_slice(&FREE_SECTOR.to_le_bytes());
+        }
+    }
+}
+
 fn map_cfb_err(err: std::io::Error) -> Error {
     // The cfb crate expresses everything as io::Error. Most common errors from
     // it are `InvalidData` for structural problems and `NotFound` for missing
@@ -197,6 +240,21 @@ mod tests {
         for entry in &children {
             assert!(entry.is_stream);
         }
+    }
+
+    #[test]
+    fn opens_with_stale_difat_entry_past_fat_count() {
+        let mut bytes = build_sample();
+        let num_fat = u32::from_le_bytes(bytes[44..48].try_into().unwrap()) as usize;
+        let first_dir = bytes[48..52].to_vec();
+        // Stale entry right after the last real one, pointing at a non-FAT sector.
+        let slot = 76 + 4 * num_fat;
+        bytes[slot..slot + 4].copy_from_slice(&first_dir);
+        assert!(cfb::CompoundFile::open(Cursor::new(bytes.clone())).is_err());
+
+        let mut cf = CompoundFile::open(bytes).unwrap();
+        assert_eq!(cf.read_stream("Library/Data").unwrap(), b"the data");
+        assert_eq!(cf.read_stream("Library/Header").unwrap(), b"hdr-bytes");
     }
 
     #[test]

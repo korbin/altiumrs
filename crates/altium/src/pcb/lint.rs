@@ -9,6 +9,7 @@ use std::io::Read;
 use crate::compound::CompoundFile;
 use crate::error::Result;
 
+use super::layer_kind;
 use super::records::{kind_name, split_footprint_records, RawRecord};
 
 /// One finding of [`check_pcblib`].
@@ -105,6 +106,60 @@ pub fn check_pcblib(cf: &mut CompoundFile) -> Result<Vec<Problem>> {
         }
     } else {
         problems.push(lib_problem("Library/Data is missing or empty".into()));
+    }
+    // Placement maps mechanical layers by the kind table, so it must list
+    // exactly the kinds the parameter block declares.
+    if let Some(block) = c_string_block(&lib_data) {
+        let params = crate::parameter::ParameterMap::parse_bytes(block, b'|');
+        let declared = layer_kind::declared_kinds(params.iter().map(|(k, v, _)| (k, v)));
+        for d in declared.iter().filter(|d| d.code.is_none()) {
+            problems.push(lib_problem(format!(
+                "Library/Data gives Mechanical {} the unknown layer kind {:?}",
+                d.mech, d.name
+            )));
+        }
+        let want: BTreeSet<(u32, u32)> = declared
+            .iter()
+            .filter_map(|d| Some((layer_kind::table_layer(d.mech), d.code?)))
+            .collect();
+        let describe = |set: Vec<&(u32, u32)>| {
+            set.iter()
+                .map(|&&(layer, kind)| {
+                    let mech = layer_kind::mech_of_table_layer(layer)
+                        .map_or_else(|| format!("layer {layer:#x}"), |m| format!("Mechanical {m}"));
+                    let kind = layer_kind::kind_name(kind).map_or_else(|| kind.to_string(), str::to_string);
+                    format!("{mech} {kind}")
+                })
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        match cf.try_read_stream("Library/LayerKindMapping/Data")? {
+            None if !want.is_empty() => problems.push(lib_problem(
+                "Library/LayerKindMapping is missing; Altium places every mechanical layer by number".into(),
+            )),
+            None => {}
+            Some(data) => match layer_kind::decode(&data) {
+                None => problems.push(lib_problem("Library/LayerKindMapping/Data does not parse".into())),
+                Some(entries) => {
+                    let have: BTreeSet<(u32, u32)> = entries.into_iter().collect();
+                    let missing: Vec<_> = want.difference(&have).collect();
+                    let extra: Vec<_> = have.difference(&want).collect();
+                    if !missing.is_empty() {
+                        problems.push(lib_problem(format!(
+                            "LayerKindMapping lacks {} layer kind(s) Library/Data declares ({}); Altium places those layers by number",
+                            missing.len(),
+                            describe(missing)
+                        )));
+                    }
+                    if !extra.is_empty() {
+                        problems.push(lib_problem(format!(
+                            "LayerKindMapping lists layer kind(s) Library/Data does not declare ({})",
+                            describe(extra)
+                        )));
+                    }
+                }
+            },
+        }
     }
     let mut section_keys: BTreeMap<String, String> = BTreeMap::new();
     if let Some(sk) = cf.try_read_stream("SectionKeys")? {

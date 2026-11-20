@@ -1020,6 +1020,91 @@ fn edited_pad_fields_survive_raw_record_write() {
     assert_eq!(reread.components[0].pads[0].raw_record, p.raw_record);
 }
 
+/// Altium keeps the i16 at main block offset 114 in step with a pad's layer
+/// (1 Top, -1 Bottom, 15 Multi-Layer). Moving a read pad to the bottom side
+/// through the raw-record path updates it; an untouched pad keeps its bytes.
+#[test]
+fn pad_moved_to_bottom_layer_updates_side_word() {
+    use altium::{Coord, CoordPoint};
+    let mut lib = pcb::Library::default();
+    lib.unique_id = "PADSIDEA".into();
+    let mut comp = pcb::Component::new("PADSIDE");
+    for (d, y) in [("1", -0.635), ("2", 0.635)] {
+        comp.pads.push(
+            pcb::PadBuilder::new()
+                .at(Coord::ZERO, Coord::from_mm(y))
+                .size(Coord::from_mm(0.8), Coord::from_mm(0.8))
+                .layer(1)
+                .designator(d)
+                .build(),
+        );
+    }
+    lib.components.push(comp);
+    let mut parsed = pcb::Library::from_bytes(lib.to_bytes().unwrap()).expect("read back");
+    // As Altium writes a Top pad.
+    for p in &mut parsed.components[0].pads {
+        let raw = p.raw_record.as_mut().expect("raw record");
+        raw[114..116].copy_from_slice(&1i16.to_le_bytes());
+    }
+    let pad = &mut parsed.components[0].pads[1];
+    pad.layer = 32;
+    pad.location = CoordPoint::new(Coord::ZERO, Coord::from_mm(-0.635));
+
+    let again = pcb::Library::from_bytes(parsed.to_bytes().unwrap()).expect("read edited");
+    let (top, bottom) = (&again.components[0].pads[0], &again.components[0].pads[1]);
+    assert_eq!(bottom.layer, 32);
+    assert!(bottom.is_bottom_paste_enabled && !bottom.is_top_paste_enabled);
+    assert_eq!(bottom.location.y, Coord::from_mm(-0.635));
+    assert_eq!(
+        &bottom.raw_record.as_ref().unwrap()[114..116],
+        &(-1i16).to_le_bytes()
+    );
+    assert_eq!(top.layer, 1);
+    assert_eq!(&top.raw_record.as_ref().unwrap()[114..116], &1i16.to_le_bytes());
+}
+
+/// Tracks and arcs repeat their layer as a V7 layer id (track offset 41,
+/// arc offset 52). Moving a read primitive to another layer through the
+/// raw-record path rewrites it; an untouched one keeps its bytes.
+#[test]
+fn moved_track_and_arc_update_v7_layer_id() {
+    use altium::{Coord, CoordPoint};
+    let mut lib = pcb::Library::default();
+    lib.unique_id = "SILKSIDE".into();
+    let mut comp = pcb::Component::new("SILKSIDE");
+    for _ in 0..2 {
+        let mut track = pcb::Track::default();
+        track.start = CoordPoint::new(Coord::from_mm(-1.0), Coord::ZERO);
+        track.end = CoordPoint::new(Coord::from_mm(1.0), Coord::ZERO);
+        track.width = Coord::from_mm(0.2);
+        track.layer = 33;
+        comp.tracks.push(track);
+        let mut arc = pcb::Arc::default();
+        arc.radius = Coord::from_mm(1.0);
+        arc.end_angle = 90.0;
+        arc.width = Coord::from_mm(0.2);
+        arc.layer = 33;
+        comp.arcs.push(arc);
+    }
+    lib.components.push(comp);
+    let mut parsed = pcb::Library::from_bytes(lib.to_bytes().unwrap()).expect("read back");
+    let c = &mut parsed.components[0];
+    assert!(c.tracks[1].raw_record.is_some() && c.arcs[1].raw_record.is_some());
+    c.tracks[1].layer = 34;
+    c.arcs[1].layer = 34;
+
+    let again = pcb::Library::from_bytes(parsed.to_bytes().unwrap()).expect("read edited");
+    let c = &again.components[0];
+    let v7 = |r: &Option<Vec<u8>>, at: usize| {
+        u32::from_le_bytes(r.as_ref().unwrap()[at..at + 4].try_into().unwrap())
+    };
+    assert_eq!((c.tracks[1].layer, c.arcs[1].layer), (34, 34));
+    assert_eq!(v7(&c.tracks[1].raw_record, 41), 0x0103_0007);
+    assert_eq!(v7(&c.arcs[1].raw_record, 52), 0x0103_0007);
+    assert_eq!(v7(&c.tracks[0].raw_record, 41), 0x0103_0006);
+    assert_eq!(v7(&c.arcs[0].raw_record, 52), 0x0103_0006);
+}
+
 /// Pad-to-die length and delay sit at main block offsets 158 (`i32`) and
 /// 194 (`f64`, seconds), where KiCad's Altium importer reads them. Both the
 /// typed writer and the raw-record patch path keep them.
@@ -1067,4 +1152,115 @@ fn pad_pin_package_length_and_delay_round_trip() {
     let again = pcb::Document::from_bytes(edited.to_bytes().expect("write")).expect("re-parse");
     assert_eq!(again.pads[0].pin_package_length.to_raw(), 0);
     assert_eq!(again.pads[0].pin_package_delay, 1.7965e-10);
+}
+
+/// Mechanical layers 17..32 do not fit a primitive's layer byte: Altium
+/// clamps it to Mechanical 16 and records the real layer only in the V7 id
+/// (track offset 41, arc offset 52). `layer_v7` carries it through the typed
+/// writer, the reader and the raw-record path, including an edited record.
+#[test]
+fn track_and_arc_on_mechanical_20_keep_their_v7_layer() {
+    use altium::{Coord, CoordPoint};
+    const MECH20: u32 = 0x0102_0014;
+    let mut lib = pcb::Library::default();
+    lib.unique_id = "MECHTWNT".into();
+    let mut comp = pcb::Component::new("MECH20");
+    let mut track = pcb::Track::default();
+    track.start = CoordPoint::new(Coord::from_mm(-1.0), Coord::ZERO);
+    track.end = CoordPoint::new(Coord::from_mm(1.0), Coord::ZERO);
+    track.width = Coord::from_mm(0.1);
+    track.layer = 72;
+    track.layer_v7 = MECH20;
+    comp.tracks.push(track.clone());
+    track.layer_v7 = 0; // plain Mechanical 16
+    comp.tracks.push(track);
+    let mut arc = pcb::Arc::default();
+    arc.radius = Coord::from_mm(0.5);
+    arc.end_angle = 360.0;
+    arc.width = Coord::from_mm(0.1);
+    arc.layer = 72;
+    arc.layer_v7 = MECH20;
+    comp.arcs.push(arc);
+    lib.components.push(comp);
+    let tail = |r: &Option<Vec<u8>>, at: usize| {
+        u32::from_le_bytes(r.as_ref().unwrap()[at..at + 4].try_into().unwrap())
+    };
+
+    let mut parsed = pcb::Library::from_bytes(lib.to_bytes().unwrap()).expect("read back");
+    let c = &parsed.components[0];
+    assert_eq!((c.tracks[0].layer, c.tracks[0].layer_v7), (72, MECH20));
+    assert_eq!((c.tracks[1].layer, c.tracks[1].layer_v7), (72, 0));
+    assert_eq!((c.arcs[0].layer, c.arcs[0].layer_v7), (72, MECH20));
+    assert_eq!(tail(&c.tracks[0].raw_record, 41), MECH20);
+    assert_eq!(tail(&c.tracks[1].raw_record, 41), 0x0102_0010);
+    assert_eq!(tail(&c.arcs[0].raw_record, 52), MECH20);
+
+    // An edited record (raw-record path) keeps the layer, and a plain
+    // Mechanical 16 track can be moved to Mechanical 24 through `layer_v7`.
+    let c = &mut parsed.components[0];
+    c.tracks[0].end = CoordPoint::new(Coord::from_mm(2.0), Coord::ZERO);
+    c.tracks[1].layer_v7 = 0x0102_0018;
+    c.arcs[0].radius = Coord::from_mm(0.25);
+    let again = pcb::Library::from_bytes(parsed.to_bytes().unwrap()).expect("read edited");
+    let c = &again.components[0];
+    assert_eq!(c.tracks[0].layer_v7, MECH20);
+    assert_eq!(c.tracks[0].end.x, Coord::from_mm(2.0));
+    assert_eq!(c.tracks[1].layer_v7, 0x0102_0018);
+    assert_eq!(tail(&c.tracks[1].raw_record, 41), 0x0102_0018);
+    assert_eq!((c.arcs[0].layer_v7, c.arcs[0].radius), (MECH20, Coord::from_mm(0.25)));
+}
+
+/// `layer_v7` describes a primitive only while its layer byte is the clamped
+/// Mechanical 16. Moving a Mechanical 20 track or arc to another layer gives it
+/// that layer's V7 id rather than keeping the stale override.
+#[test]
+fn moved_mechanical_20_track_takes_its_new_layers_v7_id() {
+    use altium::{Coord, CoordPoint};
+    const MECH20: u32 = 0x0102_0014;
+    let mut lib = pcb::Library::default();
+    lib.unique_id = "MECHMOVE".into();
+    let mut comp = pcb::Component::new("MECHMOVE");
+    let mut track = pcb::Track::default();
+    track.start = CoordPoint::new(Coord::from_mm(-1.0), Coord::ZERO);
+    track.end = CoordPoint::new(Coord::from_mm(1.0), Coord::ZERO);
+    track.width = Coord::from_mm(0.1);
+    track.layer = 72;
+    track.layer_v7 = MECH20;
+    comp.tracks.push(track);
+    let mut arc = pcb::Arc::default();
+    arc.radius = Coord::from_mm(0.5);
+    arc.end_angle = 90.0;
+    arc.width = Coord::from_mm(0.1);
+    arc.layer = 72;
+    arc.layer_v7 = MECH20;
+    comp.arcs.push(arc);
+    lib.components.push(comp);
+    let tail = |r: &Option<Vec<u8>>, at: usize| {
+        u32::from_le_bytes(r.as_ref().unwrap()[at..at + 4].try_into().unwrap())
+    };
+
+    let mut parsed = pcb::Library::from_bytes(lib.to_bytes().unwrap()).expect("read back");
+    let c = &mut parsed.components[0];
+    assert_eq!(c.tracks[0].layer_v7, MECH20);
+    c.tracks[0].layer = 1;
+    c.arcs[0].layer = 1;
+    let again = pcb::Library::from_bytes(parsed.to_bytes().unwrap()).expect("read edited");
+    let c = &again.components[0];
+    assert_eq!((c.tracks[0].layer, c.tracks[0].layer_v7), (1, 0));
+    assert_eq!(tail(&c.tracks[0].raw_record, 41), 0x0100_0001);
+    assert_eq!((c.arcs[0].layer, c.arcs[0].layer_v7), (1, 0));
+    assert_eq!(tail(&c.arcs[0].raw_record, 52), 0x0100_0001);
+
+    // The typed writer path (no raw record) follows the same rule.
+    let mut fresh = pcb::Track::default();
+    fresh.layer = 1;
+    fresh.layer_v7 = MECH20;
+    fresh.width = Coord::from_mm(0.1);
+    let mut lib2 = pcb::Library::default();
+    lib2.unique_id = "MECHTYPE".into();
+    let mut comp2 = pcb::Component::new("MECHTYPE");
+    comp2.tracks.push(fresh);
+    lib2.components.push(comp2);
+    let back = pcb::Library::from_bytes(lib2.to_bytes().unwrap()).expect("read typed");
+    assert_eq!(tail(&back.components[0].tracks[0].raw_record, 41), 0x0100_0001);
 }

@@ -105,3 +105,54 @@ fn entry_distance_is_scaled_from_grid_slots() {
     let parsed = sch::Document::from_bytes(bytes).expect("read");
     assert_eq!(parsed.sheet_symbols[0].entries[0].distance_from_top, dxp(90));
 }
+
+#[test]
+fn harness_entry_half_slot_offset_is_read_and_written() {
+    // Altium stores an entry half a slot below the grid as
+    // DISTANCEFROMTOP=<slots> plus DistanceFromTop_Frac1=500000 (5 DXP);
+    // the entry's connection point must include it, or wires drawn to the
+    // entry never join.
+    let mut doc = sch::Document::default();
+    let mut hc = sch::HarnessConnector::default();
+    hc.location = CoordPoint::new(dxp(190), dxp(705));
+    hc.x_size = dxp(40);
+    hc.y_size = dxp(15);
+    for (name, d) in [("TXD", 5), ("RXD", 15)] {
+        let mut e = sch::HarnessEntry::default();
+        e.name = name.into();
+        e.side = 1;
+        e.distance_from_top = dxp(d);
+        hc.entries.push(e);
+    }
+    doc.harness_connectors.push(hc);
+    let bytes = doc.to_bytes().expect("write");
+    {
+        let mut cf = altium::compound::CompoundFile::open(bytes.clone()).expect("ole");
+        let add = cf.read_stream("Additional").expect("Additional stream");
+        let text = String::from_utf8_lossy(&add).to_string();
+        assert!(text.contains("|DISTANCEFROMTOP_FRAC1=500000"), "{text}");
+        assert!(text.contains("|DISTANCEFROMTOP=1|"), "RXD: one whole slot + half: {text}");
+    }
+    let parsed = sch::Document::from_bytes(bytes).expect("read");
+    let p = &parsed.harness_connectors[0];
+    assert!(parsed.raw_records.is_empty());
+    assert_eq!(p.entries[0].distance_from_top, dxp(5));
+    assert_eq!(p.entries[1].distance_from_top, dxp(15));
+    assert!(
+        p.entries.iter().all(|e| e.common.extra.iter().all(|x| !x.0.eq_ignore_ascii_case("DistanceFromTop_Frac1"))),
+        "the fraction is a typed field, not a pass-through key"
+    );
+}
+
+#[test]
+fn harness_entry_mixed_case_frac_key_parses() {
+    // Altium writes the key as DistanceFromTop_Frac1.
+    let mut params = altium::parameter::ParameterMap::default();
+    params.insert("RECORD", "216");
+    params.insert("SIDE", "1");
+    params.insert("DistanceFromTop", "1");
+    params.insert("DistanceFromTop_Frac1", "500000");
+    params.insert("Name", "RXD");
+    let e = sch::codec::harness_entry_from_params(&params);
+    assert_eq!(e.distance_from_top, dxp(15));
+}

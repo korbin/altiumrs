@@ -249,8 +249,10 @@ fn power_port_styles_render() {
     }
     let svg = comp.render_svg(RenderOptions::default());
     assert!(svg.contains("<svg "));
-    // Each power glyph is composed of lines / circles. Count drawing ops > 11.
+    // Each power glyph is composed of lines / polylines / polygons / circles.
     let total_ops = svg.matches("<line").count()
+        + svg.matches("<polyline").count()
+        + svg.matches("<polygon").count()
         + svg.matches("<circle").count()
         + svg.matches("<ellipse").count();
     assert!(total_ops >= 11, "got {total_ops} ops");

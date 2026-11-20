@@ -76,6 +76,9 @@ enum Command {
         width: u32,
         #[arg(long, default_value_t = 1024)]
         height: u32,
+        /// Leave out the sheet's visible grid (schematic documents).
+        #[arg(long)]
+        no_grid: bool,
     },
     /// Pretty-print the modeled primitive lists for a component.
     Inspect {
@@ -159,7 +162,7 @@ enum Command {
     /// "document": ..}` with binary blobs as base64 strings.
     ToJson {
         /// Source file (`.PcbDoc`, `.SchDoc`, `.PcbLib`, `.SchLib`,
-        /// `.IntLib`, `.LibPkg`, `.BomDoc`).
+        /// `.IntLib`, `.LibPkg`, `.BomDoc`, `.PCBDwf`).
         path: PathBuf,
         /// Output file. Defaults to stdout.
         #[arg(short, long)]
@@ -264,7 +267,8 @@ async fn main() -> Result<()> {
             component,
             width,
             height,
-        } => cmd_render(&path, &output, component.as_deref(), width, height).await,
+            no_grid,
+        } => cmd_render(&path, &output, component.as_deref(), width, height, !no_grid).await,
         Command::Inspect { path, component } => cmd_inspect(&path, component.as_deref()).await,
         Command::Flatten {
             path,
@@ -383,6 +387,7 @@ async fn cmd_info(path: &Path) -> Result<()> {
                 "date": header.map(|h| h.date().to_string()),
             })
         }
+        AltiumFile::PcbDrawing(dwf) => drawing_summary(&dwf, false),
     };
     println!("{}", serde_json::to_string_pretty(&summary)?);
     Ok(())
@@ -422,10 +427,12 @@ async fn cmd_render(
     component: Option<&str>,
     width: u32,
     height: u32,
+    show_grid: bool,
 ) -> Result<()> {
     let opts = RenderOptions {
         width,
         height,
+        show_grid,
         ..RenderOptions::default()
     };
     let svg_target = output
@@ -445,10 +452,11 @@ async fn cmd_render(
         }
         AltiumFile::SchLibrary(lib) => {
             let comp = pick_sch_component(&lib, component)?;
+            let style = lib.render_style();
             if svg_target {
-                tokio::fs::write(output, comp.render_svg(opts)).await?;
+                tokio::fs::write(output, comp.render_svg_with_style(opts, &style)).await?;
             } else {
-                let png = comp.render_png(opts).map_err(|e| anyhow!(e))?;
+                let png = comp.render_png_with_style(opts, &style).map_err(|e| anyhow!(e))?;
                 tokio::fs::write(output, png).await?;
             }
         }
@@ -492,10 +500,11 @@ async fn cmd_render(
                 .footprint_libraries
                 .iter()
                 .find_map(|e| pick_pcb_component(&e.library, want).ok());
-            let comp_sch = intlib
-                .schematic_libraries
-                .iter()
-                .find_map(|e| pick_sch_component(&e.library, want).ok());
+            let comp_sch = intlib.schematic_libraries.iter().find_map(|e| {
+                pick_sch_component(&e.library, want)
+                    .ok()
+                    .map(|c| (c, e.library.render_style()))
+            });
             if let Some(comp) = comp_pcb {
                 if svg_target {
                     tokio::fs::write(output, comp.render_svg(opts)).await?;
@@ -503,11 +512,11 @@ async fn cmd_render(
                     let png = comp.render_png(opts).map_err(|e| anyhow!(e))?;
                     tokio::fs::write(output, png).await?;
                 }
-            } else if let Some(comp) = comp_sch {
+            } else if let Some((comp, style)) = comp_sch {
                 if svg_target {
-                    tokio::fs::write(output, comp.render_svg(opts)).await?;
+                    tokio::fs::write(output, comp.render_svg_with_style(opts, &style)).await?;
                 } else {
-                    let png = comp.render_png(opts).map_err(|e| anyhow!(e))?;
+                    let png = comp.render_png_with_style(opts, &style).map_err(|e| anyhow!(e))?;
                     tokio::fs::write(output, png).await?;
                 }
             } else {
@@ -525,6 +534,11 @@ async fn cmd_render(
         AltiumFile::BomDocument(_) => {
             return Err(anyhow!(
                 "BomDoc has no rendered geometry; use `altium bom` to export CSV/JSON instead"
+            ));
+        }
+        AltiumFile::PcbDrawing(_) => {
+            return Err(anyhow!(
+                "rendering Draftsman drawings is not supported; use `inspect` or `to-json`"
             ));
         }
     }
@@ -667,6 +681,7 @@ async fn cmd_inspect(path: &Path, component: Option<&str>) -> Result<()> {
                 "manufacturer_part_number": it.manufacturer_part_number(),
             })).collect::<Vec<_>>(),
         }),
+        AltiumFile::PcbDrawing(dwf) => drawing_summary(&dwf, true),
     };
     println!("{}", serde_json::to_string_pretty(&summary)?);
     Ok(())
@@ -686,6 +701,23 @@ fn emit_output(output: Option<&Path>, text: &str) -> Result<()> {
 
 async fn cmd_to_json(path: &Path, output: Option<&Path>, compact: bool) -> Result<()> {
     let file = AltiumFile::read(path).await?;
+    if let AltiumFile::PcbDrawing(d) = &file {
+        // Written directly, not through serde_json::Value: Value sorts object
+        // keys, and Draftsman XML members are positional.
+        #[derive(serde::Serialize)]
+        struct Envelope<'a> {
+            kind: &'static str,
+            document: &'a altium::PcbDrawing,
+        }
+        let env = Envelope { kind: "PcbDrawing", document: d };
+        let mut text = if compact {
+            serde_json::to_string(&env)?
+        } else {
+            serde_json::to_string_pretty(&env)?
+        };
+        text.push('\n');
+        return emit_output(output, &text);
+    }
     let value = match &file {
         AltiumFile::PcbDocument(d) => json!({"kind": "PcbDocument", "document": d}),
         AltiumFile::PcbLibrary(d) => json!({"kind": "PcbLibrary", "document": d}),
@@ -694,6 +726,7 @@ async fn cmd_to_json(path: &Path, output: Option<&Path>, compact: bool) -> Resul
         AltiumFile::IntegratedLibrary(d) => json!({"kind": "IntegratedLibrary", "document": d}),
         AltiumFile::LibraryPackage(d) => json!({"kind": "LibraryPackage", "document": d}),
         AltiumFile::BomDocument(d) => json!({"kind": "BomDocument", "document": d}),
+        AltiumFile::PcbDrawing(_) => unreachable!("handled above"),
     };
     let mut text = if compact {
         serde_json::to_string(&value)?
@@ -706,6 +739,23 @@ async fn cmd_to_json(path: &Path, output: Option<&Path>, compact: bool) -> Resul
 
 async fn cmd_from_json(path: &Path, output: &Path) -> Result<()> {
     let text = std::fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
+    #[derive(serde::Deserialize)]
+    struct KindOnly {
+        kind: String,
+    }
+    if serde_json::from_str::<KindOnly>(&text).is_ok_and(|k| k.kind == "PcbDrawing") {
+        // Deserialized straight from the text so member order is kept.
+        #[derive(serde::Deserialize)]
+        struct Envelope {
+            document: altium::PcbDrawing,
+        }
+        let env: Envelope = serde_json::from_str(&text)?;
+        tokio::fs::write(output, env.document.to_bytes()?)
+            .await
+            .with_context(|| format!("write {}", output.display()))?;
+        println!("wrote {}", output.display());
+        return Ok(());
+    }
     let mut value: serde_json::Value = serde_json::from_str(&text)?;
     let kind = value
         .get("kind")
@@ -795,6 +845,7 @@ async fn document_json(path: &Path) -> Result<String> {
         AltiumFile::IntegratedLibrary(d) => serde_json::to_string(d)?,
         AltiumFile::LibraryPackage(d) => serde_json::to_string(d)?,
         AltiumFile::BomDocument(d) => serde_json::to_string(d)?,
+        AltiumFile::PcbDrawing(d) => serde_json::to_string(d)?,
     })
 }
 
@@ -1367,6 +1418,46 @@ async fn cmd_split(path: &Path, out_dir: &Path, name_override: Option<&str>) -> 
     Ok(())
 }
 
+/// `info` / `inspect` summary of a Draftsman drawing: pages and their items
+/// (millimetres), plus document parameters and note text when `detail`.
+fn drawing_summary(dwf: &altium::PcbDrawing, detail: bool) -> serde_json::Value {
+    let pages: Vec<_> = dwf
+        .pages()
+        .map(|p| {
+            let items: Vec<_> = p
+                .items()
+                .map(|it| {
+                    let mut v = json!({"kind": it.kind(), "id": it.id(), "location_mm": it.location_mm()});
+                    if let Some(side) = it.view_side() {
+                        v["view_side"] = json!(side);
+                        v["scale"] = json!(it.scale());
+                    }
+                    if detail && it.kind() == "Note" {
+                        v["text"] = json!(it.note_texts());
+                    }
+                    v
+                })
+                .collect();
+            json!({"id": p.id(), "size_mm": p.size_mm(), "standard_size": p.standard_size(),
+                   "template": p.template(), "items": items})
+        })
+        .collect();
+    let mut v = json!({
+        "kind": "PCBDwf",
+        "format_version": dwf.format_version(),
+        "document_id": dwf.document_id(),
+        "source_document": dwf.source_document(),
+        "last_update": dwf.last_update(),
+        "elements": dwf.root.count(),
+        "pages": pages,
+    });
+    if detail {
+        v["parameters"] = json!(dwf.parameters().into_iter().filter(|(_, v)| !v.is_empty())
+            .collect::<std::collections::BTreeMap<_, _>>());
+    }
+    v
+}
+
 fn kind_label(file: &AltiumFile) -> &'static str {
     match file {
         AltiumFile::PcbLibrary(_) => ".PcbLib",
@@ -1376,6 +1467,7 @@ fn kind_label(file: &AltiumFile) -> &'static str {
         AltiumFile::IntegratedLibrary(_) => ".IntLib",
         AltiumFile::LibraryPackage(_) => ".LibPkg",
         AltiumFile::BomDocument(_) => ".BomDoc",
+        AltiumFile::PcbDrawing(_) => ".PCBDwf",
     }
 }
 

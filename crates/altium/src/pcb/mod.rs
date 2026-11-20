@@ -12,6 +12,7 @@ pub(crate) mod flatten;
 pub mod geometry;
 pub mod guids;
 pub mod layer;
+pub mod layer_kind;
 pub mod library;
 pub mod model3d;
 pub mod padvia;

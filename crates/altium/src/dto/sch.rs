@@ -803,12 +803,14 @@ sch_record! {
 
 sch_record! {
     /// Harness entry (record 216): one named signal on a harness connector.
-    /// `DISTANCEFROMTOP` counts 100-mil grid slots, like a sheet entry.
+    /// `DISTANCEFROMTOP` counts 100-mil grid slots, like a sheet entry;
+    /// `DISTANCEFROMTOP_FRAC1` adds the sub-slot remainder in raw units
+    /// (an entry half a slot down carries 500000 = 5 DXP).
     "216" => HarnessEntryDto {
         #[altium(name = "OWNERINDEXADDITIONALLIST")] pub owner_index_additional_list: bool,
         #[altium(name = "SIDE")] pub side: i32,
         #[altium(name = "DISTANCEFROMTOP")] pub distance_from_top: i32,
-        #[altium(name = "DISTANCEFROMTOP_FRAC")] pub distance_from_top_frac: i32,
+        #[altium(name = "DISTANCEFROMTOP_FRAC1")] pub distance_from_top_frac: i32,
         #[altium(name = "NAME")] pub name: Option<String>,
         #[altium(name = "COLOR")] pub color: i32,
         #[altium(name = "AREACOLOR")] pub area_color: i32,

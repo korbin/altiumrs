@@ -4,6 +4,8 @@
 
 use crate::color::Color;
 
+pub use super::text::FontFace;
+
 /// Horizontal anchor for a text draw call.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum TextAnchorH {
@@ -178,6 +180,33 @@ pub trait RenderContext {
         style: TextStyle,
     );
 
+    /// Single line of text in a specific font face, `em` pixels high, with its baseline at
+    /// `y` and its left edge / centre / right edge (per `h_anchor`) at `x`. Callers that need
+    /// exact placement position the baseline themselves from [`super::text::face_metrics`].
+    fn text_face(
+        &mut self,
+        x: f64,
+        y: f64,
+        em: f64,
+        content: &str,
+        color: Color,
+        face: FontFace,
+        h_anchor: TextAnchorH,
+    ) {
+        let style = TextStyle {
+            bold: face.bold,
+            italic: face.italic,
+            h_anchor,
+            v_anchor: TextAnchorV::Baseline,
+            rotation: 0.0,
+        };
+        self.text_styled(x, y, em, content, color, style);
+    }
+
+    /// Dash pattern (alternating on / off lengths, in pixels) for subsequent strokes. An
+    /// empty pattern restores solid lines.
+    fn set_line_dash(&mut self, _pattern: &[f64]) {}
+
     /// Draw an embedded image (PNG, JPEG, BMP bytes) into a rectangle.
     ///
     /// The default does nothing — backends that can decode raster bytes
@@ -269,6 +298,8 @@ pub struct RenderOptions {
     pub padding: u32,
     /// Solid background. `None` keeps the canvas transparent.
     pub background: Option<Color>,
+    /// Draw the sheet's visible grid (schematic documents whose sheet has it turned on).
+    pub show_grid: bool,
 }
 
 impl Default for RenderOptions {
@@ -278,6 +309,7 @@ impl Default for RenderOptions {
             height: 512,
             padding: 16,
             background: Some(Color::WHITE),
+            show_grid: true,
         }
     }
 }

@@ -31,11 +31,12 @@ pub fn coord_to_dxp_frac(coord: Coord) -> (i32, i32) {
     (dxp, frac)
 }
 
-/// Map a `LineWidth` index (0=Small, 1=Medium, 2=Large) to a real Coord.
+/// Map a `LineWidth` index (0=Smallest, 1=Small, 2=Medium, 3=Large) to a real Coord.
 pub fn line_width_from_index(index: i32) -> Coord {
     match index {
         1 => Coord::from_mils(2.0),
         2 => Coord::from_mils(4.0),
+        3 => Coord::from_mils(6.0),
         _ => Coord::from_mils(1.0),
     }
 }
@@ -43,7 +44,9 @@ pub fn line_width_from_index(index: i32) -> Coord {
 /// Reverse: pick the closest index for a given line width.
 pub fn line_width_to_index(width: Coord) -> i32 {
     let mils = width.to_mils();
-    if mils >= 3.0 {
+    if mils >= 5.0 {
+        3
+    } else if mils >= 3.0 {
         2
     } else if mils >= 1.5 {
         1

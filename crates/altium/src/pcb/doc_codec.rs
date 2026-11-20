@@ -652,7 +652,11 @@ pub fn polygon_to_params(p: &Polygon, params: &mut ParameterMap) {
         }
     }
     params.insert("LAYER", layer_byte_to_name(p.layer));
-    params.insert("NET", p.net.clone().unwrap_or_default());
+    // Altium omits NET on unconnected ("No Net") polygons; writing an empty NET= would
+    // change the record (a polygon without the key read back as net "").
+    if let Some(net) = &p.net {
+        params.insert("NET", net.clone());
+    }
     if let Some(name) = &p.name {
         if !name.is_empty() {
             params.insert("NAME", name.clone());
@@ -1229,5 +1233,30 @@ fn collect_additional_optional(
         None
     } else {
         Some(additional)
+    }
+}
+
+
+#[cfg(test)]
+mod polygon_net_tests {
+    use super::*;
+
+    #[test]
+    fn no_net_polygon_keeps_net_key_absent() {
+        let src = ParameterMap::parse("|LAYER=TOP|POLYGONTYPE=Polygon|NAME=OUT_GND|");
+        let p = polygon_from_params(&src);
+        assert_eq!(p.net, None);
+        let mut out = ParameterMap::parse("");
+        polygon_to_params(&p, &mut out);
+        assert_eq!(out.get("NET"), None, "no-net polygon must not gain an empty NET key");
+    }
+
+    #[test]
+    fn netted_polygon_keeps_its_net() {
+        let src = ParameterMap::parse("|LAYER=TOP|POLYGONTYPE=Polygon|NET=GND|");
+        let p = polygon_from_params(&src);
+        let mut out = ParameterMap::parse("");
+        polygon_to_params(&p, &mut out);
+        assert_eq!(out.get("NET"), Some("GND"));
     }
 }

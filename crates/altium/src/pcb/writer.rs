@@ -16,6 +16,7 @@ use super::binary::{
 };
 use super::component::Component;
 use super::document::Document;
+use super::layer_kind;
 use super::library::Library;
 use super::primitives::{Arc, ComponentBody, Fill, Pad, Region, ShapeVertex, Text, Track, Via};
 use crate::binary::BinaryWriter;
@@ -164,11 +165,14 @@ fn write_library_storage(
     }
     write_library_models(cf, library)?;
     write_default_library_stubs(cf, library)?;
-    // Drop a TOC carried in from an older export; it is regenerated above.
+    // Drop a TOC carried in from an older export and the carried kind table;
+    // both are written above.
     let extra: BTreeMap<String, Vec<u8>> = library
         .additional_library_streams
         .iter()
-        .filter(|(k, _)| !k.starts_with("ComponentParamsTOC/"))
+        .filter(|(k, _)| {
+            !k.starts_with("ComponentParamsTOC/") && k.as_str() != "LayerKindMapping/Data"
+        })
         .map(|(k, v)| (k.clone(), v.clone()))
         .collect();
     write_additional_streams(cf, "Library", &extra)?;
@@ -183,10 +187,9 @@ fn write_storage_header(cf: &mut CompoundFile, path: &str, record_count: i32) ->
     Ok(())
 }
 
-fn write_library_data(cf: &mut CompoundFile, library: &Library) -> Result<()> {
-    let mut buf = Cursor::new(Vec::<u8>::new());
-    let mut bw = BinaryWriter::new(&mut buf);
-
+/// The parameter block written to `Library/Data`: the stored one completed
+/// with defaults, or the defaults alone.
+fn effective_library_parameters(library: &Library) -> ParameterMap {
     let mut params = ParameterMap::new();
     if let Some(stored) = &library.library_parameters {
         super::defaults::ensure_pcblib_parameters_complete(
@@ -198,6 +201,14 @@ fn write_library_data(cf: &mut CompoundFile, library: &Library) -> Result<()> {
         super::defaults::populate_default_pcblib_parameters(&mut params, library.components.len());
         params.insert("WEIGHT", library.components.len().to_string());
     }
+    params
+}
+
+fn write_library_data(cf: &mut CompoundFile, library: &Library) -> Result<()> {
+    let mut buf = Cursor::new(Vec::<u8>::new());
+    let mut bw = BinaryWriter::new(&mut buf);
+
+    let params = effective_library_parameters(library);
     write_c_string_param_block(&mut bw, &params)?;
 
     bw.write_u32(library.components.len() as u32)?;
@@ -497,12 +508,21 @@ fn write_default_library_stubs(cf: &mut CompoundFile, library: &Library) -> Resu
     if !contains_library_stream(library, "LayerKindMapping/Header") {
         cf.write_stream("Library/LayerKindMapping/Header", &u32_le_bytes(1))?;
     }
-    if !contains_library_stream(library, "LayerKindMapping/Data") {
-        cf.write_stream(
-            "Library/LayerKindMapping/Data",
-            &default_layer_kind_mapping_data(),
-        )?;
-    }
+    // Placement maps layers by this table, so it must list every kind the
+    // parameter block declares (an empty stub makes Altium place a mechanical
+    // layer by number). A carried table that already agrees is kept as is.
+    let params = effective_library_parameters(library);
+    let kinds = layer_kind::entries_from_parameters(params.iter().map(|(k, v, _)| (k, v)));
+    cf.write_stream(
+        "Library/LayerKindMapping/Data",
+        &layer_kind::mapping_stream(
+            &kinds,
+            library
+                .additional_library_streams
+                .get("LayerKindMapping/Data")
+                .map(Vec::as_slice),
+        ),
+    )?;
     if !contains_library_stream(library, "ModelsNoEmbed/Header") {
         cf.write_stream("Library/ModelsNoEmbed/Header", &u32_le_bytes(0))?;
     }
@@ -575,12 +595,16 @@ fn u32_le_bytes(n: u32) -> [u8; 4] {
     n.to_le_bytes()
 }
 
-fn default_layer_kind_mapping_data() -> Vec<u8> {
-    let mut out = Vec::with_capacity(20);
-    out.extend_from_slice(&8u32.to_le_bytes());
-    out.extend_from_slice(&[0x31, 0x00, 0x2E, 0x00, 0x30, 0x00, 0x00, 0x00]);
-    out.extend_from_slice(&[0u8; 8]);
-    out
+/// The `LayerKindMapping/Data` stream for a board parameter block.
+fn doc_layer_kind_mapping_data(document: &Document, carried: Option<&[u8]>) -> Vec<u8> {
+    let kinds = layer_kind::entries_from_parameters(
+        document
+            .board_parameters
+            .iter()
+            .flatten()
+            .map(|(k, v)| (k.as_str(), v.as_str())),
+    );
+    layer_kind::mapping_stream(&kinds, carried)
 }
 
 fn default_pad_via_library_data() -> Vec<u8> {
@@ -848,6 +872,7 @@ fn write_body_param_block<W: Write + Seek>(
 fn write_arc<W: Write + Seek>(bw: &mut BinaryWriter<W>, arc: &Arc) -> Result<()> {
     if let Some(raw) = &arc.raw_record {
         let mut b = raw.clone();
+        let moved = b.first() != Some(&(arc.layer as u8));
         patch_common_prefix(
             &mut b,
             arc.layer as u8,
@@ -868,6 +893,10 @@ fn write_arc<W: Write + Seek>(bw: &mut BinaryWriter<W>, arc: &Arc) -> Result<()>
         patch_f64(&mut b, 25, arc.start_angle);
         patch_f64(&mut b, 33, arc.end_angle);
         patch_i32(&mut b, 41, arc.width.to_raw());
+        // V7 layer id at offset 52, kept in step as for tracks.
+        if (moved || v7_override(arc.layer, arc.layer_v7)) && b.len() >= 56 {
+            b[52..56].copy_from_slice(&arc_v7(arc).to_le_bytes());
+        }
         return bw.write_block(|w| {
             w.write_bytes(&b)?;
             Ok(())
@@ -901,7 +930,7 @@ fn write_arc<W: Write + Seek>(bw: &mut BinaryWriter<W>, arc: &Arc) -> Result<()>
         w.write_u16(0)?;
         w.write_u8(0)?;
         w.write_u32(0)?;
-        w.write_u32(v7_layer_id(arc.layer))?;
+        w.write_u32(arc_v7(arc))?;
         w.write_u32(0)?;
         Ok(())
     })
@@ -922,6 +951,20 @@ fn write_pad<W: Write + Seek>(bw: &mut BinaryWriter<W>, pad: &Pad) -> Result<()>
     // Raw path: patch the mutable fields into the original main block.
     if let Some(raw) = &pad.raw_record {
         let mut b = raw.clone();
+        // Offset 114 holds an i16 that Altium keeps in step with the pad's
+        // layer: 1 on Top, -1 on Bottom, 15 on Multi-Layer in every pad it
+        // writes. A pad moved to another layer gets the new layer's value.
+        if b.len() >= 116 && b[0] != pad.layer as u8 {
+            let side: Option<i16> = match pad.layer {
+                1 => Some(1),
+                32 => Some(-1),
+                74 => Some(15),
+                _ => None,
+            };
+            if let Some(v) = side {
+                b[114..116].copy_from_slice(&v.to_le_bytes());
+            }
+        }
         patch_common_prefix(
             &mut b,
             pad.layer as u8,
@@ -1188,6 +1231,7 @@ fn write_via<W: Write + Seek>(bw: &mut BinaryWriter<W>, via: &Via) -> Result<()>
 fn write_track<W: Write + Seek>(bw: &mut BinaryWriter<W>, track: &Track) -> Result<()> {
     if let Some(raw) = &track.raw_record {
         let mut b = raw.clone();
+        let moved = b.first() != Some(&(track.layer as u8));
         patch_common_prefix(
             &mut b,
             track.layer as u8,
@@ -1206,6 +1250,12 @@ fn write_track<W: Write + Seek>(bw: &mut BinaryWriter<W>, track: &Track) -> Resu
         patch_point(&mut b, 13, track.start);
         patch_point(&mut b, 21, track.end);
         patch_i32(&mut b, 29, track.width.to_raw());
+        // The V7 layer id at offset 41 repeats the layer. Keep it in step
+        // when an edit moves the track; Mechanical 17+ is recorded only
+        // there (`layer_v7`, with the layer byte clamped to Mechanical 16).
+        if (moved || v7_override(track.layer, track.layer_v7)) && b.len() >= 45 {
+            b[41..45].copy_from_slice(&track_v7(track).to_le_bytes());
+        }
         return bw.write_block(|w| {
             w.write_bytes(&b)?;
             Ok(())
@@ -1240,7 +1290,7 @@ fn write_track<W: Write + Seek>(bw: &mut BinaryWriter<W>, track: &Track) -> Resu
         w.write_u8(0)?;
         w.write_u32(0)?;
         w.write_u8(0)?;
-        w.write_u32(v7_layer_id(track.layer))?;
+        w.write_u32(track_v7(track))?;
         w.write_u32(0)?;
         Ok(())
     })
@@ -1306,11 +1356,7 @@ fn write_text<W: Write + Seek>(
         w.write_u8(i32::from(text.text_kind) as u8)?; // 160 authoritative kind
         w.write_font_name(text.bar_code_font_name.as_deref().unwrap_or("Arial"))?; // 161..225
         w.write_u8(if text.bar_code_show_text { 1 } else { 0 })?; // 225
-        w.write_u32(if text.layer_v7 != 0 {
-            text.layer_v7
-        } else {
-            v7_layer_id(text.layer)
-        })?; // 226
+        w.write_u32(text_v7(text))?; // 226
         w.write_u8(if text.is_frame { 1 } else { 0 })?; // 230
         w.write_u8(if text.is_offset_border { 1 } else { 0 })?; // 231
         w.write_i32(i32::MIN)?; // 232 reserved
@@ -1325,6 +1371,43 @@ fn write_text<W: Write + Seek>(
     // The full text lives in WideStrings6; this 8-bit copy is UTF-8 in files
     // Altium writes (`10kΩ` = `31 30 6B CE A9`), so match that.
     bw.write_pascal_utf8_string_block(&text.text)
+}
+
+/// Legacy layer byte of Mechanical 16, the value Altium clamps Mechanical 17+ to.
+const MECHANICAL_16: i32 = 72;
+
+/// Whether `layer_v7` applies: it is set and the layer byte is still the clamped
+/// Mechanical 16. A primitive moved to any other layer takes that layer's id instead.
+fn v7_override(layer: i32, layer_v7: u32) -> bool {
+    layer_v7 != 0 && layer == MECHANICAL_16
+}
+
+/// The V7 layer id a track record carries: `layer_v7` while it applies (Mechanical
+/// 17+), else the one implied by the layer byte.
+fn track_v7(track: &Track) -> u32 {
+    if v7_override(track.layer, track.layer_v7) {
+        track.layer_v7
+    } else {
+        v7_layer_id(track.layer)
+    }
+}
+
+/// As [`track_v7`] for arcs.
+fn arc_v7(arc: &Arc) -> u32 {
+    if v7_override(arc.layer, arc.layer_v7) {
+        arc.layer_v7
+    } else {
+        v7_layer_id(arc.layer)
+    }
+}
+
+/// As [`track_v7`] for texts.
+fn text_v7(text: &Text) -> u32 {
+    if v7_override(text.layer, text.layer_v7) {
+        text.layer_v7
+    } else {
+        v7_layer_id(text.layer)
+    }
 }
 
 /// Altium's V7 layer identifier for a legacy layer byte (the value stored in
@@ -2187,7 +2270,8 @@ fn write_doc_storages_in_canonical_order(
         ("PADVIALIBRARY.LIBRARYNAME", "<Local>"),
         ("PADVIALIBRARY.DISPLAYUNITS", "1"),
     ]);
-    let layer_kind_data = default_layer_kind_mapping_data();
+    let layer_kind_data =
+        doc_layer_kind_mapping_data(doc, leftover.remove("LayerKindMapping/Data").as_deref());
     let fvi_data = default_file_version_info_data();
 
     // Pre-Board6.
@@ -2465,7 +2549,7 @@ fn write_doc_default_root_stubs(cf: &mut CompoundFile, document: &Document) -> R
             ("PADVIALIBRARY.DISPLAYUNITS", "1"),
         ]),
     )?;
-    emit("LayerKindMapping", 1, &default_layer_kind_mapping_data())?;
+    emit("LayerKindMapping", 1, &doc_layer_kind_mapping_data(document, None))?;
 
     // Legacy `Texts` storage — Altium expects it present, but tolerates
     // an empty Data payload.

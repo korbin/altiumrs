@@ -1414,6 +1414,14 @@ fn pcblib_text_keeps_extended_mechanical_layer_id() {
     assert_eq!(parsed.components[0].texts[0].layer_v7, 0x0102_001D);
     assert_eq!(parsed.components[0].texts[1].layer_v7, 0);
     assert_eq!(parsed.components[0].texts[1].layer, 63);
+
+    // The extended id only describes the clamped Mechanical 16 byte: a text
+    // moved to another layer takes that layer's id instead of the stale one.
+    let mut moved = parsed;
+    moved.components[0].texts[0].layer = 33; // Top Overlay
+    let again = pcb::Library::from_bytes(moved.to_bytes().unwrap()).unwrap();
+    assert_eq!(again.components[0].texts[0].layer, 33);
+    assert_eq!(again.components[0].texts[0].layer_v7, 0);
 }
 
 #[test]
@@ -1728,4 +1736,85 @@ fn pcblib_side_tables_follow_the_records() {
     assert!(pcb_bytes_contain(&pcb_stream(&file2, "SIDE/Data"), b"PADINDEX=3"));
     let mut cf = altium::compound::CompoundFile::open(file2).unwrap();
     assert!(check_pcblib(&mut cf).unwrap().is_empty());
+}
+
+/// Altium places a footprint's mechanical layers by the `LayerKindMapping`
+/// table, not by the `MECHKIND` entries in `Library/Data`: with the empty
+/// stub the writer used to emit, an assembly outline lands on whatever the
+/// board keeps at that layer number. The table now follows the declared
+/// kinds, an agreeing table is kept as is, and `check_pcblib` reports a stale
+/// one.
+#[test]
+fn pcblib_layer_kind_table_follows_declared_kinds() {
+    use altium::parameter::ParameterMap;
+    use altium::pcb::layer_kind;
+    use altium::pcb::lint::check_pcblib;
+    let mut params = ParameterMap::new();
+    for (i, id, name, kind) in [
+        (8, 16908292, "Top Designator", "DesignatorTop"),
+        (11, 16908295, "Top Assembly", "AssemblyTop"),
+        (12, 16908296, "Top Component Center", "ComponentCenterTop"),
+        (24, 16908308, "Bottom Assembly", "AssemblyBottom"),
+    ] {
+        params.insert(&format!("LAYER_V8_{i}NAME"), name);
+        params.insert(&format!("LAYER_V8_{i}LAYERID"), id.to_string());
+        params.insert(&format!("LAYER_V8_{i}MECHKIND"), kind);
+    }
+    let mut lib = pcb::Library::default();
+    lib.unique_id = "KINDKIND".into();
+    lib.library_parameters = Some(params);
+    lib.components.push(pcb::Component::new("K"));
+    let want = vec![(60, 13), (63, 1), (64, 7), (0x0400_0014, 2)];
+
+    let file = lib.to_bytes().unwrap();
+    let table = |f: &[u8]| pcb_stream(f, "Library/LayerKindMapping/Data");
+    assert_eq!(layer_kind::decode(&table(&file)), Some(want.clone()));
+    let mut cf = altium::compound::CompoundFile::open(file.clone()).unwrap();
+    assert!(check_pcblib(&mut cf).unwrap().is_empty());
+
+    // the empty stub carried in from an earlier write is replaced
+    let mut parsed = pcb::Library::from_bytes(file).unwrap();
+    parsed
+        .additional_library_streams
+        .insert("LayerKindMapping/Data".into(), layer_kind::encode(&[]));
+    let file2 = parsed.to_bytes().unwrap();
+    assert_eq!(layer_kind::decode(&table(&file2)), Some(want.clone()));
+
+    // a table that already agrees keeps its own order and bytes
+    let mut reordered = want.clone();
+    reordered.reverse();
+    parsed
+        .additional_library_streams
+        .insert("LayerKindMapping/Data".into(), layer_kind::encode(&reordered));
+    let file3 = parsed.to_bytes().unwrap();
+    assert_eq!(table(&file3), layer_kind::encode(&reordered));
+
+    let mut cf = altium::compound::CompoundFile::open(file3).unwrap();
+    cf.write_stream("Library/LayerKindMapping/Data", &layer_kind::encode(&[]))
+        .unwrap();
+    let problems = check_pcblib(&mut cf).unwrap();
+    assert_eq!(problems.len(), 1, "{problems:?}");
+    assert!(problems[0].message.contains("lacks 4 layer kind(s)"));
+    assert!(problems[0].message.contains("Mechanical 7 AssemblyTop"));
+    assert!(problems[0].message.contains("Mechanical 20 AssemblyBottom"));
+}
+
+#[test]
+fn pcbdoc_layer_kind_table_follows_declared_kinds() {
+    use altium::pcb::layer_kind;
+    let mut doc = pcb::Document::default();
+    doc.board_parameters = Some(vec![
+        ("LAYER_V8_9LAYERID".into(), "16908293".into()),
+        ("LAYER_V8_9MECHKIND".into(), "AssemblyTop".into()),
+        ("LAYER_V8_10LAYERID".into(), "16908295".into()),
+        ("LAYER_V8_10MECHKIND".into(), "DesignatorTop".into()),
+    ]);
+    let file = doc.to_bytes().unwrap();
+    assert_eq!(
+        layer_kind::decode(&pcb_stream(&file, "LayerKindMapping/Data")),
+        Some(vec![(61, 1), (63, 13)])
+    );
+    let parsed = pcb::Document::from_bytes(file).unwrap();
+    assert_eq!(parsed.to_bytes().map(|f| pcb_stream(&f, "LayerKindMapping/Data")).unwrap(),
+        layer_kind::encode(&[(61, 1), (63, 13)]));
 }

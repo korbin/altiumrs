@@ -466,6 +466,7 @@ fn read_arc<R: Read + Seek>(br: &mut BinaryReader<R>) -> Result<Option<Arc>> {
     arc.is_keepout = pf.is_keepout;
     arc.flags_extra = pf.extra;
     arc.is_polygon_outline = pf.is_polygon_outline;
+    arc.layer_v7 = v7_tail_override(&body, 52, arc.layer);
     arc.raw_record = Some(body);
     Ok(Some(arc))
 }
@@ -835,6 +836,22 @@ fn read_via<R: Read + Seek>(br: &mut BinaryReader<R>) -> Result<Option<Via>> {
     Ok(Some(via))
 }
 
+/// The V7 layer id in a track/arc record tail at `offset` when it differs
+/// from the one `layer` implies: mechanical layers 17..32 do not fit the layer
+/// byte (Altium clamps it to Mechanical 16) and live only in the V7 id. Zero
+/// when the tail is absent, empty or agrees with `layer`.
+fn v7_tail_override(body: &[u8], offset: usize, layer: i32) -> u32 {
+    let Some(tail) = body.get(offset..offset + 4) else {
+        return 0;
+    };
+    let v7 = u32::from_le_bytes(tail.try_into().unwrap());
+    if v7 == 0 || v7 == super::writer::v7_layer_id(layer) {
+        0
+    } else {
+        v7
+    }
+}
+
 fn read_track<R: Read + Seek>(br: &mut BinaryReader<R>) -> Result<Option<Track>> {
     let body = br.read_block()?;
     if body.is_empty() {
@@ -893,6 +910,7 @@ fn read_track<R: Read + Seek>(br: &mut BinaryReader<R>) -> Result<Option<Track>>
     track.is_keepout = pf.is_keepout;
     track.flags_extra = pf.extra;
     track.is_polygon_outline = pf.is_polygon_outline;
+    track.layer_v7 = v7_tail_override(&body, 41, track.layer);
     track.raw_record = Some(body);
     Ok(Some(track))
 }

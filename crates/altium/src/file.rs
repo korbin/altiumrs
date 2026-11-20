@@ -20,6 +20,7 @@
 //!         println!("LibPkg: {} documents", pkg.documents().len())
 //!     }
 //!     AltiumFile::BomDocument(doc) => println!("BomDoc: {} items", doc.item_count()),
+//!     AltiumFile::PcbDrawing(dwf) => println!("PCBDwf: {} pages", dwf.pages().count()),
 //! }
 //! # Ok(()) }
 //! ```
@@ -30,6 +31,7 @@ use std::path::Path;
 use tokio::io::{AsyncRead, AsyncReadExt};
 
 use crate::bom::BomDocument;
+use crate::draftsman::PcbDrawing;
 use crate::error::{Error, Result};
 use crate::intlib::IntegratedLibrary;
 use crate::libpkg::LibraryPackage;
@@ -52,6 +54,8 @@ pub enum AltiumFileKind {
     LibraryPackage,
     /// `.BomDoc`: bill-of-materials document.
     BomDocument,
+    /// `.PCBDwf`: Draftsman drawing.
+    PcbDrawing,
 }
 
 impl AltiumFileKind {
@@ -73,6 +77,8 @@ impl AltiumFileKind {
             Some(Self::LibraryPackage)
         } else if ext.eq_ignore_ascii_case("bomdoc") {
             Some(Self::BomDocument)
+        } else if ext.eq_ignore_ascii_case("pcbdwf") {
+            Some(Self::PcbDrawing)
         } else {
             None
         }
@@ -97,6 +103,7 @@ impl AltiumFileKind {
             Self::IntegratedLibrary => ".IntLib",
             Self::LibraryPackage => ".LibPkg",
             Self::BomDocument => ".BomDoc",
+            Self::PcbDrawing => ".PCBDwf",
         }
     }
 
@@ -111,11 +118,11 @@ impl AltiumFileKind {
         )
     }
 
-    /// `true` for `.PcbDoc`, `.SchDoc`, and `.BomDoc`.
+    /// `true` for `.PcbDoc`, `.SchDoc`, `.BomDoc`, and `.PCBDwf`.
     pub fn is_document(self) -> bool {
         matches!(
             self,
-            Self::PcbDocument | Self::SchDocument | Self::BomDocument
+            Self::PcbDocument | Self::SchDocument | Self::BomDocument | Self::PcbDrawing
         )
     }
 }
@@ -131,6 +138,7 @@ pub enum AltiumFile {
     IntegratedLibrary(IntegratedLibrary),
     LibraryPackage(LibraryPackage),
     BomDocument(BomDocument),
+    PcbDrawing(PcbDrawing),
 }
 
 impl AltiumFile {
@@ -165,6 +173,7 @@ impl AltiumFile {
                 Self::LibraryPackage(LibraryPackage::parse(&text)?)
             }
             AltiumFileKind::BomDocument => Self::BomDocument(BomDocument::from_bytes(bytes)?),
+            AltiumFileKind::PcbDrawing => Self::PcbDrawing(PcbDrawing::from_bytes(bytes)?),
         })
     }
 
@@ -189,6 +198,7 @@ impl AltiumFile {
             Self::IntegratedLibrary(lib) => lib.to_bytes(),
             Self::LibraryPackage(pkg) => Ok(pkg.to_string_crlf().into_bytes()),
             Self::BomDocument(doc) => doc.to_bytes(),
+            Self::PcbDrawing(doc) => doc.to_bytes(),
         }
     }
 
@@ -211,6 +221,7 @@ impl AltiumFile {
             Self::IntegratedLibrary(_) => AltiumFileKind::IntegratedLibrary,
             Self::LibraryPackage(_) => AltiumFileKind::LibraryPackage,
             Self::BomDocument(_) => AltiumFileKind::BomDocument,
+            Self::PcbDrawing(_) => AltiumFileKind::PcbDrawing,
         }
     }
 

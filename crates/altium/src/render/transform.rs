@@ -40,8 +40,10 @@ impl CoordTransform {
         }
         let inner_w = (width.saturating_sub(2 * padding)) as f64;
         let inner_h = (height.saturating_sub(2 * padding)) as f64;
-        let bw = bounds.width().to_raw().max(1) as f64;
-        let bh = bounds.height().to_raw().max(1) as f64;
+        // Spans in i64: a damaged file can put coordinates at both ends of the i32 range.
+        let span = |lo: i32, hi: i32| (i64::from(hi) - i64::from(lo)).max(1) as f64;
+        let bw = span(bounds.min.x.to_raw(), bounds.max.x.to_raw());
+        let bh = span(bounds.min.y.to_raw(), bounds.max.y.to_raw());
         let sx = inner_w / bw;
         let sy = inner_h / bh;
         let scale = sx.min(sy);
@@ -64,11 +66,12 @@ impl CoordTransform {
     }
 
     pub fn world_to_screen(&self, point: CoordPoint) -> (f64, f64) {
-        let dx = (point.x.to_raw() - self.origin_x) as f64 * self.scale;
+        let diff = |a: i32, b: i32| (i64::from(a) - i64::from(b)) as f64 * self.scale;
+        let dx = diff(point.x.to_raw(), self.origin_x);
         let dy = if self.flip_y {
-            (self.origin_y - point.y.to_raw()) as f64 * self.scale
+            diff(self.origin_y, point.y.to_raw())
         } else {
-            (point.y.to_raw() - self.origin_y) as f64 * self.scale
+            diff(point.y.to_raw(), self.origin_y)
         };
         (self.offset_x + dx, self.offset_y + dy)
     }

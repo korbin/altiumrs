@@ -3,6 +3,7 @@
 use std::fmt::Write;
 
 use super::context::{RenderContext, RenderOptions, TextAnchorH, TextAnchorV, TextStyle, ccw_sweep};
+use super::text::{FontFace, generic_family};
 use crate::color::Color;
 
 /// Accumulates SVG drawing commands as a string.
@@ -14,6 +15,8 @@ pub struct SvgContext {
     open_groups: usize,
     /// The layer whose `<g>` is currently open (for `set_layer` grouping).
     cur_layer: Option<i32>,
+    /// ` stroke-dasharray="…"` for dashed strokes, empty for solid.
+    dash: String,
 }
 
 impl SvgContext {
@@ -24,6 +27,7 @@ impl SvgContext {
             group_depth: Vec::new(),
             open_groups: 0,
             cur_layer: None,
+            dash: String::new(),
         }
     }
 
@@ -42,8 +46,10 @@ impl SvgContext {
         if let Some(bg) = self.options.background {
             let _ = write!(
                 out,
-                "<rect width=\"{}\" height=\"{}\" fill=\"{}\"/>",
-                self.options.width, self.options.height, bg
+                "<rect width=\"{}\" height=\"{}\" {}/>",
+                self.options.width,
+                self.options.height,
+                paint("fill", bg)
             );
         }
         out.push_str(&self.body);
@@ -51,16 +57,26 @@ impl SvgContext {
         out
     }
 
+    /// `stroke-linecap` for the current dash state: dashes end square, as in the raster
+    /// backend, so dotted lines look the same in both.
+    fn cap(&self) -> &'static str {
+        if self.dash.is_empty() {
+            " stroke-linecap=\"round\""
+        } else {
+            " stroke-linecap=\"butt\""
+        }
+    }
+
     fn fill_attr(fill: Option<Color>) -> String {
         match fill {
-            Some(c) => format!("fill=\"{c}\""),
+            Some(c) => paint("fill", c),
             None => "fill=\"none\"".to_string(),
         }
     }
 
-    fn stroke_attr(stroke: Option<Color>, width: f64) -> String {
+    fn stroke_attr(&self, stroke: Option<Color>, width: f64) -> String {
         match stroke {
-            Some(c) => format!("stroke=\"{c}\" stroke-width=\"{width}\""),
+            Some(c) => format!("{} stroke-width=\"{width}\"{}", paint("stroke", c), self.dash),
             None => "stroke=\"none\"".to_string(),
         }
     }
@@ -68,9 +84,10 @@ impl SvgContext {
 
 impl RenderContext for SvgContext {
     fn line(&mut self, x1: f64, y1: f64, x2: f64, y2: f64, width: f64, color: Color) {
+        let (stroke, cap, dash) = (paint("stroke", color), self.cap(), &self.dash);
         let _ = write!(
             self.body,
-            "<line x1=\"{x1}\" y1=\"{y1}\" x2=\"{x2}\" y2=\"{y2}\" stroke=\"{color}\" stroke-width=\"{width}\" stroke-linecap=\"round\"/>"
+            "<line x1=\"{x1}\" y1=\"{y1}\" x2=\"{x2}\" y2=\"{y2}\" {stroke} stroke-width=\"{width}\"{cap}{dash}/>"
         );
     }
 
@@ -88,7 +105,7 @@ impl RenderContext for SvgContext {
             self.body,
             "<rect x=\"{x}\" y=\"{y}\" width=\"{w}\" height=\"{h}\" {} {}/>",
             Self::fill_attr(fill),
-            Self::stroke_attr(stroke, stroke_width)
+            self.stroke_attr(stroke, stroke_width)
         );
     }
 
@@ -108,7 +125,7 @@ impl RenderContext for SvgContext {
             self.body,
             "<rect x=\"{x}\" y=\"{y}\" width=\"{w}\" height=\"{h}\" rx=\"{rx}\" ry=\"{ry}\" {} {}/>",
             Self::fill_attr(fill),
-            Self::stroke_attr(stroke, stroke_width)
+            self.stroke_attr(stroke, stroke_width)
         );
     }
 
@@ -125,7 +142,7 @@ impl RenderContext for SvgContext {
             self.body,
             "<circle cx=\"{cx}\" cy=\"{cy}\" r=\"{radius}\" {} {}/>",
             Self::fill_attr(fill),
-            Self::stroke_attr(stroke, stroke_width)
+            self.stroke_attr(stroke, stroke_width)
         );
     }
 
@@ -143,7 +160,7 @@ impl RenderContext for SvgContext {
             self.body,
             "<ellipse cx=\"{cx}\" cy=\"{cy}\" rx=\"{rx}\" ry=\"{ry}\" {} {}/>",
             Self::fill_attr(fill),
-            Self::stroke_attr(stroke, stroke_width)
+            self.stroke_attr(stroke, stroke_width)
         );
     }
 
@@ -170,7 +187,10 @@ impl RenderContext for SvgContext {
         let sweep_flag = 0;
         let _ = write!(
             self.body,
-            "<path d=\"M {x1} {y1} A {radius} {radius} 0 {large_arc} {sweep_flag} {x2} {y2}\" stroke=\"{color}\" stroke-width=\"{stroke_width}\" fill=\"none\" stroke-linecap=\"round\"/>"
+            "<path d=\"M {x1} {y1} A {radius} {radius} 0 {large_arc} {sweep_flag} {x2} {y2}\" {} stroke-width=\"{stroke_width}\" fill=\"none\"{}{}/>",
+            paint("stroke", color),
+            self.cap(),
+            self.dash
         );
     }
 
@@ -198,7 +218,10 @@ impl RenderContext for SvgContext {
         let sweep_flag = 0;
         let _ = write!(
             self.body,
-            "<path d=\"M {x1} {y1} A {rx} {ry} 0 {large_arc} {sweep_flag} {x2} {y2}\" stroke=\"{color}\" stroke-width=\"{stroke_width}\" fill=\"none\" stroke-linecap=\"round\"/>"
+            "<path d=\"M {x1} {y1} A {rx} {ry} 0 {large_arc} {sweep_flag} {x2} {y2}\" {} stroke-width=\"{stroke_width}\" fill=\"none\"{}{}/>",
+            paint("stroke", color),
+            self.cap(),
+            self.dash
         );
     }
 
@@ -213,9 +236,10 @@ impl RenderContext for SvgContext {
             }
             let _ = write!(pts, "{x},{y}");
         }
+        let (stroke, cap, dash) = (paint("stroke", color), self.cap(), &self.dash);
         let _ = write!(
             self.body,
-            "<polyline points=\"{pts}\" stroke=\"{color}\" stroke-width=\"{stroke_width}\" fill=\"none\" stroke-linejoin=\"round\"/>"
+            "<polyline points=\"{pts}\" {stroke} stroke-width=\"{stroke_width}\" fill=\"none\" stroke-linejoin=\"round\"{cap}{dash}/>"
         );
     }
 
@@ -240,7 +264,7 @@ impl RenderContext for SvgContext {
             self.body,
             "<polygon points=\"{pts}\" {} {}/>",
             Self::fill_attr(fill),
-            Self::stroke_attr(stroke, stroke_width)
+            self.stroke_attr(stroke, stroke_width)
         );
     }
 
@@ -255,8 +279,18 @@ impl RenderContext for SvgContext {
     ) {
         let _ = write!(
             self.body,
-            "<path d=\"M {} {} C {} {} {} {} {} {}\" stroke=\"{color}\" stroke-width=\"{width}\" fill=\"none\" stroke-linecap=\"round\"/>",
-            p0.0, p0.1, p1.0, p1.1, p2.0, p2.1, p3.0, p3.1
+            "<path d=\"M {} {} C {} {} {} {} {} {}\" {} stroke-width=\"{width}\" fill=\"none\"{}{}/>",
+            p0.0,
+            p0.1,
+            p1.0,
+            p1.1,
+            p2.0,
+            p2.1,
+            p3.0,
+            p3.1,
+            paint("stroke", color),
+            self.cap(),
+            self.dash
         );
     }
 
@@ -290,6 +324,7 @@ impl RenderContext for SvgContext {
         } else {
             ""
         };
+        let fill = paint("fill", color);
         let transform = if style.rotation != 0.0 {
             // SVG rotates clockwise; flip the sign so positive degrees go ccw.
             format!(" transform=\"rotate({} {x} {y})\"", -style.rotation)
@@ -298,9 +333,47 @@ impl RenderContext for SvgContext {
         };
         let _ = write!(
             self.body,
-            "<text x=\"{x}\" y=\"{y}\" font-size=\"{size}\" fill=\"{color}\" font-family=\"sans-serif\" text-anchor=\"{anchor}\" dominant-baseline=\"{baseline}\"{weight}{italic}{transform}>{}</text>",
+            "<text x=\"{x}\" y=\"{y}\" font-size=\"{size}\" {fill} font-family=\"sans-serif\" text-anchor=\"{anchor}\" dominant-baseline=\"{baseline}\"{weight}{italic}{transform}>{}</text>",
             xml_escape(content)
         );
+    }
+
+    fn text_face(
+        &mut self,
+        x: f64,
+        y: f64,
+        em: f64,
+        content: &str,
+        color: Color,
+        face: FontFace,
+        h_anchor: TextAnchorH,
+    ) {
+        if content.is_empty() {
+            return;
+        }
+        let anchor = match h_anchor {
+            TextAnchorH::Left => "start",
+            TextAnchorH::Center => "middle",
+            TextAnchorH::Right => "end",
+        };
+        let weight = if face.bold { " font-weight=\"bold\"" } else { "" };
+        let italic = if face.italic { " font-style=\"italic\"" } else { "" };
+        let family = xml_escape(&format!("'{}', {}", face.family, generic_family(face.family)));
+        let fill = paint("fill", color);
+        let _ = write!(
+            self.body,
+            "<text x=\"{x}\" y=\"{y}\" font-size=\"{em}\" {fill} font-family=\"{family}\" text-anchor=\"{anchor}\" white-space=\"pre\" xml:space=\"preserve\"{weight}{italic}>{}</text>",
+            xml_escape(content)
+        );
+    }
+
+    fn set_line_dash(&mut self, pattern: &[f64]) {
+        self.dash = if pattern.is_empty() {
+            String::new()
+        } else {
+            let v: Vec<String> = pattern.iter().map(|p| format!("{p:.3}")).collect();
+            format!(" stroke-dasharray=\"{}\"", v.join(" "))
+        };
     }
 
     fn image(&mut self, data: &[u8], x: f64, y: f64, w: f64, h: f64) {
@@ -358,6 +431,17 @@ impl RenderContext for SvgContext {
     fn scale(&mut self, sx: f64, sy: f64) {
         let _ = write!(self.body, "<g transform=\"scale({sx} {sy})\">");
         self.open_groups += 1;
+    }
+}
+
+/// `name="#rrggbb"`, plus `name-opacity` for a translucent colour (SVG 1.1 colour values
+/// carry no alpha).
+fn paint(name: &str, c: Color) -> String {
+    let rgb = Color::rgb(c.r, c.g, c.b);
+    if c.a == 255 {
+        format!("{name}=\"{rgb}\"")
+    } else {
+        format!("{name}=\"{rgb}\" {name}-opacity=\"{:.3}\"", f64::from(c.a) / 255.0)
     }
 }
 

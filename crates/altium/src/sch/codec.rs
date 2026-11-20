@@ -1893,6 +1893,11 @@ fn entry_slots_from_distance(d: Coord) -> i32 {
     dxp / ENTRY_SLOT_DXP
 }
 
+/// Raw remainder of `d` below its whole 100-mil slots.
+fn entry_frac_from_distance(d: Coord) -> i32 {
+    d.to_raw() - entry_distance_from_slots(entry_slots_from_distance(d), 0).to_raw()
+}
+
 // Harness connector (215) / harness entry (216) / harness type (217)
 
 pub fn harness_connector_from_params(params: &ParameterMap) -> HarnessConnector {
@@ -1955,6 +1960,7 @@ pub fn harness_entry_to_params(e: &HarnessEntry, params: &mut ParameterMap) {
     d.owner_index_additional_list = e.owner_index_additional_list;
     d.side = e.side;
     d.distance_from_top = entry_slots_from_distance(e.distance_from_top);
+    d.distance_from_top_frac = entry_frac_from_distance(e.distance_from_top);
     d.name = if e.name.is_empty() {
         None
     } else {

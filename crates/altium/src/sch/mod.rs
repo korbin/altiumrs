@@ -11,7 +11,7 @@ pub mod reader;
 pub mod writer;
 
 pub use component::{Component, RawRecord};
-pub use document::Document;
+pub use document::{Document, SheetInfo};
 pub use implementation::{Implementation, MapDefiner};
 pub use library::Library;
 pub use primitives::{
