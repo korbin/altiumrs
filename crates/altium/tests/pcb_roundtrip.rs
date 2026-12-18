@@ -1264,3 +1264,116 @@ fn moved_mechanical_20_track_takes_its_new_layers_v7_id() {
     let back = pcb::Library::from_bytes(lib2.to_bytes().unwrap()).expect("read typed");
     assert_eq!(tail(&back.components[0].tracks[0].raw_record, 41), 0x0100_0001);
 }
+
+fn contains(haystack: &[u8], needle: &[u8]) -> bool {
+    haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+/// Altium leaves stale bytes after the terminator of a text's 64-byte font
+/// name buffers when it re-saves a library. They survive a round trip while
+/// the name is unchanged; a renamed font is written zero-padded again, and
+/// clean buffers are not carried at all.
+#[test]
+fn text_font_name_buffer_tail_survives_round_trip() {
+    let mut buffer = vec![0x36u8; 64];
+    for (i, unit) in "Arial\0".encode_utf16().enumerate() {
+        buffer[2 * i..2 * i + 2].copy_from_slice(&unit.to_le_bytes());
+    }
+    let mut lib = pcb::Library::default();
+    lib.unique_id = "FONTTAIL".into();
+    let mut comp = pcb::Component::new("FONTTAIL");
+    for stale in [true, false] {
+        let mut text = pcb::Text::default();
+        text.text = ".Designator".into();
+        text.layer = 60;
+        text.font_name = Some("Arial".into());
+        if stale {
+            text.font_name_buffer = Some(buffer.clone());
+            text.bar_code_font_name_buffer = Some(buffer.clone());
+        }
+        comp.texts.push(text);
+    }
+    lib.components.push(comp);
+
+    let parsed = pcb::Library::from_bytes(lib.to_bytes().unwrap()).expect("read back");
+    let texts = &parsed.components[0].texts;
+    assert_eq!(texts[0].font_name.as_deref(), Some("Arial"));
+    assert_eq!(texts[0].font_name_buffer.as_deref(), Some(&buffer[..]));
+    assert_eq!(
+        texts[0].bar_code_font_name_buffer.as_deref(),
+        Some(&buffer[..])
+    );
+    assert!(texts[1].font_name_buffer.is_none() && texts[1].bar_code_font_name_buffer.is_none());
+
+    let mut renamed = parsed.clone();
+    renamed.components[0].texts[0].font_name = Some("Source Code Pro".into());
+    let again = pcb::Library::from_bytes(renamed.to_bytes().unwrap()).expect("read renamed");
+    let text = &again.components[0].texts[0];
+    assert_eq!(text.font_name.as_deref(), Some("Source Code Pro"));
+    assert!(text.font_name_buffer.is_none());
+    assert_eq!(text.bar_code_font_name_buffer.as_deref(), Some(&buffer[..]));
+}
+
+/// A footprint description with non-ASCII text is written in the layout
+/// Altium saves: `UNICODE=EXISTS` at both ends of `Parameters`, the value as
+/// UTF-8 under its plain key and a `UNICODE__DESCRIPTION` twin of UTF-16 code
+/// units. The TOC line carries it as UTF-8 too. A second round trip
+/// reproduces the stream: the markers are rebuilt, not doubled.
+#[test]
+fn non_ascii_footprint_description_uses_altium_unicode_layout() {
+    let mut lib = pcb::Library::default();
+    lib.unique_id = "UNICODEP".into();
+    let mut comp = pcb::Component::new("WURTH");
+    comp.description = Some("Würth WR-PHD".into());
+    lib.components.push(comp);
+    let bytes = lib.to_bytes().unwrap();
+
+    let mut cf = altium::compound::CompoundFile::open(bytes.clone()).expect("open");
+    let params = cf.read_stream("WURTH/Parameters").expect("Parameters");
+    let body = &params[4..];
+    assert!(body.starts_with(b"|UNICODE=EXISTS|PATTERN=WURTH|"));
+    assert!(contains(body, "|DESCRIPTION=Würth WR-PHD|".as_bytes()));
+    assert!(body.ends_with(
+        b"|UNICODE__DESCRIPTION=87,252,114,116,104,32,87,82,45,80,72,68|UNICODE=EXISTS\0"
+    ));
+    assert!(!contains(body, b"%UTF8%"));
+    let toc = cf
+        .read_stream("Library/ComponentParamsTOC/Data")
+        .expect("TOC");
+    assert!(contains(&toc, "|Description=Würth WR-PHD\r\n".as_bytes()));
+
+    let parsed = pcb::Library::from_bytes(bytes).expect("read back");
+    assert_eq!(
+        parsed.components[0].description.as_deref(),
+        Some("Würth WR-PHD")
+    );
+    let mut cf = altium::compound::CompoundFile::open(parsed.to_bytes().unwrap()).expect("reopen");
+    let again = cf
+        .read_stream("WURTH/Parameters")
+        .expect("Parameters again");
+    assert_eq!(again, params);
+}
+
+/// `UniqueIDPrimitiveInformation` lists pads; Altium leaves the storage out
+/// of a footprint that has none.
+#[test]
+fn footprint_without_pads_has_no_unique_id_storage() {
+    use altium::{Coord, CoordPoint};
+    let mut lib = pcb::Library::default();
+    lib.unique_id = "PADLESSX".into();
+    let mut outline = pcb::Component::new("OUTLINE");
+    let mut track = pcb::Track::default();
+    track.end = CoordPoint::new(Coord::from_mm(1.0), Coord::ZERO);
+    track.width = Coord::from_mm(0.15);
+    track.layer = 33;
+    outline.tracks.push(track);
+    let mut padded = pcb::Component::new("PADDED");
+    let mut pad = pcb::Pad::default();
+    pad.designator = Some("1".into());
+    padded.pads.push(pad);
+    lib.components.extend([outline, padded]);
+
+    let cf = altium::compound::CompoundFile::open(lib.to_bytes().unwrap()).expect("open");
+    assert!(!cf.is_storage("OUTLINE/UniqueIDPrimitiveInformation"));
+    assert!(cf.is_storage("PADDED/UniqueIDPrimitiveInformation"));
+}

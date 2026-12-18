@@ -422,6 +422,31 @@ impl Netlist {
             }
         }
 
+        // Same-named net labels and power ports are one net across the sheet
+        // even with no wire between them. Joining them here, rather than only
+        // grouping by the final name, keeps the relation transitive: a wire
+        // carrying two names (a `3V3` port tied to a `VCCO` port) ties every
+        // other `3V3` and `VCCO` anchor together. Grouping by name alone
+        // keeps just the first name of such a wire and strands the rest of
+        // the second net with no source.
+        let mut name_first: HashMap<&str, CoordPoint> = HashMap::new();
+        let name_anchors = doc
+            .net_labels
+            .iter()
+            .map(|l| (l.text.trim(), l.location))
+            .chain(doc.power_objects.iter().map(|p| (p.text.trim(), p.location)));
+        for (name, location) in name_anchors {
+            if name.is_empty() {
+                continue;
+            }
+            match name_first.get(name) {
+                Some(first) => uf.union(*first, location),
+                None => {
+                    name_first.insert(name, location);
+                }
+            }
+        }
+
         // Structured membership: the sheet entries and ports each net
         // reaches, keyed by union-find root like the pins. Harness signals
         // are added below once bundle names are known.
@@ -1691,6 +1716,44 @@ mod tests {
         let nl = Netlist::from_sch_document(&doc);
         assert_eq!(nl.nets.len(), 1);
         assert_eq!(nl.nets[0].name, "GND");
+    }
+
+    #[test]
+    fn schdoc_netlist_joins_nets_aliased_by_two_power_ports_on_one_wire() {
+        // A wire carries both a 3V3 and a VCCO port. R1 hangs off a separate
+        // 3V3 port, R2 off a separate VCCO port: all one net. VDD is
+        // unrelated and must stay apart.
+        let mut doc = sch::Document::default();
+        for (designator, x) in [("R1", 100.0), ("R2", 200.0), ("R3", 300.0)] {
+            doc.components.push(placed(
+                designator,
+                "R0402",
+                vec![pin_at("1", coord_pt(x, 0.0), PinOrientation::Right, 10.0)],
+            ));
+        }
+        let mut tie = sch::primitives::Wire::default();
+        tie.vertices = vec![coord_pt(0.0, 500.0), coord_pt(30.0, 500.0)];
+        doc.wires.push(tie);
+        for (text, x, y) in [
+            ("3V3", 0.0, 500.0),
+            ("VCCO", 30.0, 500.0),
+            ("3V3", 110.0, 0.0),
+            ("VCCO", 210.0, 0.0),
+            ("VDD", 310.0, 0.0),
+        ] {
+            let mut power = PowerObject::default();
+            power.text = text.into();
+            power.location = coord_pt(x, y);
+            doc.power_objects.push(power);
+        }
+
+        let nl = Netlist::from_sch_document(&doc);
+        let members: Vec<Vec<&str>> = nl
+            .nets
+            .iter()
+            .map(|n| n.connections.iter().map(|c| c.designator.as_str()).collect())
+            .collect();
+        assert_eq!(members, vec![vec!["R1", "R2"], vec!["R3"]]);
     }
 
     #[test]

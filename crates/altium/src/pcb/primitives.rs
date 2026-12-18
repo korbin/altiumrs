@@ -1230,6 +1230,29 @@ pub struct Text {
     pub bar_code_x_margin: Coord,
     pub bar_code_y_margin: Coord,
 
+    /// The record's raw 64-byte `font_name` buffer, kept only when Altium
+    /// left stale bytes after the name's terminator (it does on re-save);
+    /// written back while it still holds `font_name`.
+    #[cfg_attr(
+        feature = "serde",
+        serde(
+            default,
+            with = "crate::serde_bytes::b64_opt",
+            skip_serializing_if = "Option::is_none"
+        )
+    )]
+    pub font_name_buffer: Option<Vec<u8>>,
+    /// As `font_name_buffer`, for `bar_code_font_name`.
+    #[cfg_attr(
+        feature = "serde",
+        serde(
+            default,
+            with = "crate::serde_bytes::b64_opt",
+            skip_serializing_if = "Option::is_none"
+        )
+    )]
+    pub bar_code_font_name_buffer: Option<Vec<u8>>,
+
     pub font_id: i32,
     pub use_tt_fonts: bool,
     pub multi_line: bool,
@@ -1382,6 +1405,8 @@ impl Default for Text {
             bar_code_font_name: Some("Arial".into()),
             bar_code_x_margin: Coord::from_raw(200_000),
             bar_code_y_margin: Coord::from_raw(200_000),
+            font_name_buffer: None,
+            bar_code_font_name_buffer: None,
             font_id: 0,
             use_tt_fonts: false,
             multi_line: false,

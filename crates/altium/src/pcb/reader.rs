@@ -938,6 +938,7 @@ fn read_text<R: Read + Seek>(
     let mut font_bold = false;
     let mut font_italic = false;
     let mut font_name: Option<String> = None;
+    let mut font_name_buffer: Option<Vec<u8>> = None;
     let barcode_lr_margin = 0i32;
     let barcode_tb_margin = 0i32;
     let mut font_inverted = false;
@@ -961,6 +962,7 @@ fn read_text<R: Read + Seek>(
     let mut bar_code_render_mode = 0u8;
     let mut bar_code_inverted = false;
     let mut bar_code_font_name: Option<String> = None;
+    let mut bar_code_font_name_buffer: Option<Vec<u8>> = None;
     let mut bar_code_show_text = false;
     let mut is_frame = false;
     let mut is_offset_border = false;
@@ -981,7 +983,9 @@ fn read_text<R: Read + Seek>(
         text_kind = PcbTextKind::try_from(i32::from(br.read_u8()?)).unwrap_or(PcbTextKind::Stroke);
         font_bold = br.read_u8()? != 0;
         font_italic = br.read_u8()? != 0;
-        font_name = Some(br.read_font_name()?);
+        let (name, buffer) = br.read_font_name_with_buffer()?;
+        font_name = Some(name);
+        font_name_buffer = buffer;
         // The inverted/wide-string fields follow the font name directly
         // (subrecord offsets 110..137, matching real Altium output and
         // KiCad's importer); barcode fields live in an optional tail that
@@ -1012,7 +1016,9 @@ fn read_text<R: Read + Seek>(
         bar_code_inverted = br.read_u8()? != 0; // 159
         let kind_byte = br.read_u8()?; // 160 authoritative text kind
         text_kind = PcbTextKind::try_from(i32::from(kind_byte)).unwrap_or(text_kind);
-        bar_code_font_name = Some(br.read_font_name()?); // 161..225
+        let (name, buffer) = br.read_font_name_with_buffer()?; // 161..225
+        bar_code_font_name = Some(name);
+        bar_code_font_name_buffer = buffer;
         bar_code_show_text = br.read_u8()? != 0; // 225
         v7_tail = br.read_u32()?; // 226 V7 layer id
         is_frame = br.read_u8()? != 0; // 230
@@ -1059,6 +1065,7 @@ fn read_text<R: Read + Seek>(
     text.font_bold = font_bold;
     text.font_italic = font_italic;
     text.font_name = font_name;
+    text.font_name_buffer = font_name_buffer;
     text.is_inverted = font_inverted;
     text.inverted_border = Coord::from_raw(font_inverted_border);
     text.use_inverted_rectangle = font_inverted_rect;
@@ -1088,6 +1095,7 @@ fn read_text<R: Read + Seek>(
         text.bar_code_render_mode = i32::from(bar_code_render_mode);
         text.bar_code_inverted = bar_code_inverted;
         text.bar_code_font_name = bar_code_font_name;
+        text.bar_code_font_name_buffer = bar_code_font_name_buffer;
         text.bar_code_show_text = bar_code_show_text;
         text.is_frame = is_frame;
         text.is_offset_border = is_offset_border;

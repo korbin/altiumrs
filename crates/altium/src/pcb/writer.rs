@@ -266,11 +266,18 @@ fn write_footprint_guid_tables(
         &((order.len() as u32 + 1).to_le_bytes()),
     )?;
     cf.write_stream(format!("{section_key}/PrimitiveGuids/Data"), &guids)?;
-    cf.write_stream(
-        format!("{section_key}/UniqueIDPrimitiveInformation/Header"),
-        &count.to_le_bytes(),
-    )?;
-    cf.write_stream(format!("{section_key}/UniqueIDPrimitiveInformation/Data"), &ids)?;
+    // The table lists pads only; Altium leaves the storage out of a footprint
+    // without any.
+    if count > 0 {
+        cf.write_stream(
+            format!("{section_key}/UniqueIDPrimitiveInformation/Header"),
+            &count.to_le_bytes(),
+        )?;
+        cf.write_stream(
+            format!("{section_key}/UniqueIDPrimitiveInformation/Data"),
+            &ids,
+        )?;
+    }
     for (stream, data) in super::guids::build_side_tables(component, &order) {
         cf.write_stream(format!("{section_key}/{stream}"), &data)?;
     }
@@ -318,10 +325,61 @@ fn write_footprint_parameters(
             params.insert(k, v.clone());
         }
     }
-    write_c_string_param_block(&mut bw, &params)?;
+    if params
+        .iter()
+        .any(|(k, v, _)| !v.is_ascii() && !is_unicode_marker(k))
+    {
+        write_unicode_param_block(&mut bw, &params)?;
+    } else {
+        write_c_string_param_block(&mut bw, &params)?;
+    }
 
     cf.write_stream(format!("{section_key}/Parameters"), &buf.into_inner())?;
     Ok(())
+}
+
+/// `UNICODE` and `UNICODE__<KEY>`: the entries Altium derives from a
+/// footprint's non-ASCII parameter values.
+fn is_unicode_marker(key: &str) -> bool {
+    let key = key.to_ascii_uppercase();
+    key == "UNICODE" || key.starts_with("UNICODE__")
+}
+
+/// A footprint `Parameters` block holding non-ASCII text, laid out as Altium
+/// writes it: `UNICODE=EXISTS` at both ends, every value under its plain key
+/// (non-ASCII ones as UTF-8), and before the closing marker a
+/// `UNICODE__<KEY>` entry per non-ASCII value listing its UTF-16 code units in
+/// decimal (`87,252,114` for `Wür`). The markers are rebuilt from the values,
+/// so copies read from a file are skipped.
+fn write_unicode_param_block<W: Write + Seek>(
+    bw: &mut BinaryWriter<W>,
+    params: &ParameterMap,
+) -> Result<()> {
+    let mut bytes = b"|UNICODE=EXISTS".to_vec();
+    let mut twins = Vec::new();
+    for (key, value, _) in params.iter().filter(|(k, _, _)| !is_unicode_marker(k)) {
+        bytes.push(b'|');
+        bytes.extend_from_slice(&encoding::encode(key));
+        bytes.push(b'=');
+        bytes.extend_from_slice(value.as_bytes());
+        if !value.is_ascii() {
+            let units: Vec<String> = value.encode_utf16().map(|u| u.to_string()).collect();
+            twins.push(format!(
+                "|UNICODE__{}={}",
+                key.to_ascii_uppercase(),
+                units.join(",")
+            ));
+        }
+    }
+    for twin in twins {
+        bytes.extend_from_slice(twin.as_bytes());
+    }
+    bytes.extend_from_slice(b"|UNICODE=EXISTS");
+    bw.write_block(|w| {
+        w.write_bytes(&bytes)?;
+        w.write_u8(0)?;
+        Ok(())
+    })
 }
 
 fn write_footprint_wide_strings(
@@ -574,7 +632,8 @@ fn default_component_params_toc_data(library: &Library) -> Vec<u8> {
         let line = format!(
             "Name={name}|Pad Count={pad_count}|Height={height}|Description={description}\r\n",
         );
-        text.extend_from_slice(&encoding::encode(&line));
+        // UTF-8, as Altium writes it (`Würth` is `57 C3 BC 72 74 68`).
+        text.extend_from_slice(line.as_bytes());
     }
     text.push(0);
     let mut data = Vec::<u8>::new();
@@ -1335,7 +1394,10 @@ fn write_text<W: Write + Seek>(
         w.write_u8(i32::from(text.text_kind) as u8)?; // 43 base font type
         w.write_u8(if text.font_bold { 1 } else { 0 })?; // 44
         w.write_u8(if text.font_italic { 1 } else { 0 })?; // 45
-        w.write_font_name(text.font_name.as_deref().unwrap_or("Arial"))?; // 46..110
+        w.write_font_name_preserving(
+            text.font_name.as_deref().unwrap_or("Arial"),
+            text.font_name_buffer.as_deref(),
+        )?; // 46..110
         w.write_u8(if text.is_inverted { 1 } else { 0 })?; // 110
         w.write_i32(text.inverted_border.to_raw())?; // 111
         w.write_i32(wide_string_index)?; // 115
@@ -1354,7 +1416,10 @@ fn write_text<W: Write + Seek>(
         w.write_u8(text.bar_code_render_mode as u8)?; // 158
         w.write_u8(if text.bar_code_inverted { 1 } else { 0 })?; // 159
         w.write_u8(i32::from(text.text_kind) as u8)?; // 160 authoritative kind
-        w.write_font_name(text.bar_code_font_name.as_deref().unwrap_or("Arial"))?; // 161..225
+        w.write_font_name_preserving(
+            text.bar_code_font_name.as_deref().unwrap_or("Arial"),
+            text.bar_code_font_name_buffer.as_deref(),
+        )?; // 161..225
         w.write_u8(if text.bar_code_show_text { 1 } else { 0 })?; // 225
         w.write_u32(text_v7(text))?; // 226
         w.write_u8(if text.is_frame { 1 } else { 0 })?; // 230

@@ -175,6 +175,18 @@ impl<R: Read + Seek> BinaryReader<R> {
         self.read_exact(&mut buf)?;
         decode_font_name(&buf)
     }
+
+    /// As [`read_font_name`](Self::read_font_name), also returning the raw
+    /// buffer when it differs from the canonical zero-padded encoding of the
+    /// name (Altium leaves stale bytes after the terminator), for
+    /// `BinaryWriter::write_font_name_preserving`.
+    pub fn read_font_name_with_buffer(&mut self) -> Result<(String, Option<Vec<u8>>)> {
+        let mut buf = [0u8; 64];
+        self.read_exact(&mut buf)?;
+        let name = decode_font_name(&buf)?;
+        let raw = (buf != super::writer::encode_font_name(&name)).then(|| buf.to_vec());
+        Ok((name, raw))
+    }
 }
 
 /// Find the NUL terminator (if any) and decode the prefix as Windows-1252.

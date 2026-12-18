@@ -96,18 +96,17 @@ impl<W: Write + Seek> BinaryWriter<W> {
 
     /// Write a fixed 64-byte UTF-16LE buffer (NUL-terminated and zero-padded).
     pub fn write_font_name(&mut self, name: &str) -> io::Result<()> {
-        let mut buf = [0u8; 64];
-        let mut idx = 0usize;
-        for unit in name.encode_utf16() {
-            // Reserve 2 bytes for the NUL terminator at positions 62..64.
-            if idx + 2 > 62 {
-                break;
-            }
-            buf[idx] = (unit & 0xFF) as u8;
-            buf[idx + 1] = (unit >> 8) as u8;
-            idx += 2;
+        self.inner.write_all(&encode_font_name(name))
+    }
+
+    /// As [`write_font_name`](Self::write_font_name), but write `raw` (a
+    /// buffer read from a file) when it still holds `name`, so the bytes
+    /// Altium leaves after the terminator survive a round trip.
+    pub fn write_font_name_preserving(&mut self, name: &str, raw: Option<&[u8]>) -> io::Result<()> {
+        match raw {
+            Some(raw) if font_name_buffer_holds(raw, name) => self.inner.write_all(raw),
+            _ => self.write_font_name(name),
         }
-        self.inner.write_all(&buf)
     }
 
     /// Write a size-prefixed block; the closure produces the body, and the
@@ -172,6 +171,32 @@ impl<W: Write + Seek> BinaryWriter<W> {
             Ok(())
         })
     }
+}
+
+/// The fixed 64-byte UTF-16LE font-name buffer for `name`: at most 31 code
+/// units, NUL-terminated, zero-padded.
+pub(crate) fn encode_font_name(name: &str) -> [u8; 64] {
+    let mut buf = [0u8; 64];
+    let mut idx = 0usize;
+    for unit in name.encode_utf16() {
+        // Reserve 2 bytes for the NUL terminator at positions 62..64.
+        if idx + 2 > 62 {
+            break;
+        }
+        buf[idx] = (unit & 0xFF) as u8;
+        buf[idx + 1] = (unit >> 8) as u8;
+        idx += 2;
+    }
+    buf
+}
+
+/// Whether a 64-byte font-name buffer read from a file encodes `name`: the
+/// canonical encoding up to and including its NUL terminator, whatever
+/// follows it.
+pub(crate) fn font_name_buffer_holds(raw: &[u8], name: &str) -> bool {
+    let canonical = encode_font_name(name);
+    let units = name.encode_utf16().count().min(31);
+    raw.len() == 64 && raw[..2 * units + 2] == canonical[..2 * units + 2]
 }
 
 #[cfg(test)]
